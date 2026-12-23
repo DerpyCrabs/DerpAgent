@@ -1,0 +1,186 @@
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace};
+import std.core.text.{CStr};
+import std.linux.secret.{zeroize_strbuf};
+import std.linux.time.{monotonic};
+import pipewire.{PipeWireLoop, PwProperties, PwStream, SpaPodBuilder, SpaData, SpaChunk,
+    StreamState, StreamDirection, PW_ID_ANY, PW_STREAM_FLAG_AUTOCONNECT,
+    PW_STREAM_FLAG_MAP_BUFFERS, SPA_PARAM_EnumFormat, SPA_MEDIA_SUBTYPE_raw};
+import t3.{Client, Failure};
+
+// SPA format and raw audio IDs from spa/param/{format,audio/raw}.h.
+const FORMAT: u32 = 0x40003u32;
+const AUDIO: u32 = 1u32;
+const S16_LE: u32 = 0x103u32;
+const MAX_PCM: usize = 32000000usize;
+const STALL_NS: u64 = 5000000000u64;
+
+fn connect_input(stream: PwStream) -> Result[(), Failure] can(Ffi, Block, RawPtr) {
+    // PipeWire converts the default source to the PCM16 format T3 accepts.
+    var aligned = [0u64; 17];
+    let bytes = mut_slice_from_raw(raw_mut(inout aligned[0]) as *mut u8, 136usize);
+    var pod = try SpaPodBuilder.begin(bytes, FORMAT, SPA_PARAM_EnumFormat) else |e| return Err(Failure.Voice);
+    try pod.id(1u32, AUDIO) else |e| return Err(Failure.Voice);
+    try pod.id(2u32, SPA_MEDIA_SUBTYPE_raw) else |e| return Err(Failure.Voice);
+    try pod.id(0x10001u32, S16_LE) else |e| return Err(Failure.Voice);
+    try pod.int(0x10003u32, 16000i32) else |e| return Err(Failure.Voice);
+    try pod.int(0x10004u32, 1i32) else |e| return Err(Failure.Voice);
+    let _ = pod.finish();
+    let params = [raw_ptr(aligned[0]) as *u8];
+    try stream.connect_with_params(StreamDirection.Input, PW_ID_ANY,
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params[..]) else |e| return Err(Failure.Voice);
+    return Ok(());
+}
+
+fn append_chunk(inout pcm: StrBuf, plane: *mut SpaData) -> Result[(), Failure] can(Alloc, RawPtr) {
+    ensure(!ptr_is_null(plane) && !ptr_is_null((*plane).chunk), Failure.Voice);
+    let chunk = *(*plane).chunk;
+    let n = chunk.size as usize;
+    if n == 0usize {return Ok(());}
+    ensure((chunk.flags & 1i32) == 0i32 && n % 2usize == 0usize &&
+        n <= (*plane).maxsize as usize && n <= MAX_PCM - pcm.len(), Failure.Voice);
+    if (chunk.flags & 2i32) != 0i32 {
+        // SPA_CHUNK_FLAG_EMPTY represents silence. The mapped bytes are undefined.
+        let silence = [0u8; 1024];
+        var left = n;
+        while left > 0usize {
+            let count = min(left, silence.len());
+            try pcm.push_slice(silence[..count]) else |e| return Err(Failure.Voice);
+            left -= count;
+        }
+        return Ok(());
+    }
+    let (ptr, span) = (*plane).mapped_span();
+    ensure(!ptr_is_null(ptr), Failure.Voice);
+    let first = span as usize;
+    try pcm.push_slice(slice_from_raw(ptr, first)) else |e| return Err(Failure.Voice);
+    if first < n {
+        try pcm.push_slice(slice_from_raw((*plane).data, n - first)) else |e| return Err(Failure.Voice);
+    }
+    return Ok(());
+}
+
+linear struct Capture { owner: PipeWireLoop, stream: PwStream }
+impl Capture {
+    fn open() -> Result[Capture, Failure] can(Ffi, Block) {
+        let name = CStr.checked("DerpAgent Dictation\0") ?? return Err(Failure.Voice);
+        let settings = CStr.checked("media.type=Audio media.category=Capture media.role=Communication node.name=DerpAgent.Dictation\0") ?? return Err(Failure.Voice);
+        let owner = try PipeWireLoop.create() else |e| return Err(Failure.Voice);
+        errdefer (move owner).dispose();
+        let lp = owner.get_loop();
+        ensure(lp.fd() >= 0i32, Failure.Voice);
+        lp.enter();
+        errdefer lp.leave();
+        let props = try PwProperties.new_string(settings) else |e| return Err(Failure.Voice);
+        let stream = try PwStream.new_simple(lp, name, move props) else |e| return Err(Failure.Voice);
+        errdefer (move stream).dispose();
+        try trust(RawPtr) {connect_input(stream)};
+        return Ok(Capture {owner: move owner, stream: move stream});
+    }
+    fn dispose(own self) can(Ffi) {
+        let Capture {owner, stream} = move self;
+        (move stream).dispose();
+        owner.get_loop().leave();
+        (move owner).dispose();
+    }
+    // Process mapped buffers on the main loop, never allocate on a realtime thread.
+    fn pump(self, inout pcm: StrBuf) -> Result[(), Failure] can(Alloc, Ffi, Block, RawPtr) {
+        let _ = try self.owner.get_loop().iterate(0i32) else |e| return Err(Failure.Voice);
+        let state = self.stream.state();
+        ensure(state != StreamState.Error && state != StreamState.Unconnected, Failure.Voice);
+        if state != StreamState.Streaming {return Ok(());}
+        loop {
+            let buf = self.stream.dequeue_buffer();
+            if ptr_is_null(buf) {break;}
+            let copied = append_chunk(inout pcm, (*buf).plane(0u32));
+            try self.stream.queue_buffer(buf) else |e| return Err(Failure.Voice);
+            try copied;
+        }
+        return Ok(());
+    }
+}
+
+pub linear struct Recorder { capture: Option[Capture], pcm: StrBuf, last: u64 }
+impl Recorder {
+    pub fn new() -> Recorder {
+        return Recorder {capture: None, pcm: StrBuf.new(), last: 0u64};
+    }
+    pub fn active(self) -> bool {
+        if let Some(_) = self.capture {return true;}
+        return false;
+    }
+    pub fn fd(self) -> i32 can(Ffi) {
+        if let Some(stream) = self.capture {return stream.owner.get_loop().fd();}
+        return -1i32;
+    }
+    fn close(inout self) can(Ffi) {
+        if let Some(stream) = replace(inout self.capture, None) {(move stream).dispose();}
+    }
+    pub fn cancel(inout self) can(Ffi) {
+        self.close();
+        zeroize_strbuf(inout self.pcm);
+    }
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let Recorder {capture, pcm, last: _} = move self;
+        if let Some(stream) = move capture {(move stream).dispose();}
+        var audio = move pcm;
+        zeroize_strbuf(inout audio);
+        (move audio).dispose();
+    }
+    pub fn start(inout self) -> Result[(), Failure] can(Ffi, Block) {
+        ensure(!self.active(), Failure.Voice);
+        let now = try monotonic() else |e| return Err(Failure.Voice);
+        let capture = try Capture.open();
+        self.last = now.as_ns();
+        if let Some(old) = replace(inout self.capture, Some(move capture)) {(move old).dispose();}
+        return Ok(());
+    }
+    pub fn pump(inout self) -> Result[(), Failure] can(Alloc, Ffi, Block) {
+        let before = self.pcm.len();
+        if let Some(stream) = self.capture {
+            try trust(RawPtr) {stream.pump(inout self.pcm)};
+        } else {return Err(Failure.Voice);}
+        let now = try monotonic() else |e| return Err(Failure.Voice);
+        if self.pcm.len() != before {self.last = now.as_ns();}
+        ensure(now.as_ns() - self.last < STALL_NS, Failure.Voice);
+        return Ok(());
+    }
+    pub fn finish(inout self, inout client: Client) -> Result[StrBuf, Failure] can(Alloc, Ffi, Block) {
+        self.close();
+        defer zeroize_strbuf(inout self.pcm);
+        ensure(!self.pcm.is_empty(), Failure.Voice);
+        return client.voice(self.pcm.as_slice());
+    }
+}
+
+@test
+fn wrapped_pcm_and_silence() can(Alloc, Panic) {
+    var pcm = StrBuf.new(); defer (move pcm).dispose();
+    var samples = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8];
+    var chunk = SpaChunk {offset: 14u32, size: 6u32, stride: 2i32, flags: 0i32};
+    trust(RawPtr) {
+        var plane = SpaData {data_type: 1u32, flags: 0u32, fd: -1i64, mapoffset: 0u32,
+            maxsize: 8u32, data: raw_mut(inout samples[0]), chunk: raw_mut(inout chunk)};
+        assert(append_chunk(inout pcm, raw_mut(inout plane)) == Ok(()));
+        let expected = [7u8, 8u8, 1u8, 2u8, 3u8, 4u8];
+        assert(pcm.as_slice() == expected[..]);
+        chunk.flags = 2i32;
+        assert(append_chunk(inout pcm, raw_mut(inout plane)) == Ok(()));
+        let silence = [0u8; 6];
+        assert(pcm.len() == 12usize && pcm.as_slice()[6usize..] == silence[..]);
+        chunk.flags = 0i32;
+        chunk.size = 9u32;
+        assert(append_chunk(inout pcm, raw_mut(inout plane)) == Err(Failure.Voice));
+        chunk.size = 3u32;
+        assert(append_chunk(inout pcm, raw_mut(inout plane)) == Err(Failure.Voice));
+        assert(pcm.len() == 12usize);
+    }
+}
+
+@test
+fn cancel_clears_audio() can(Alloc, Ffi, Panic) {
+    var recorder = Recorder.new(); defer (move recorder).dispose();
+    recorder.pcm.append("sample");
+    recorder.cancel();
+    assert(recorder.pcm.is_empty() && !recorder.active() && recorder.fd() == -1i32);
+}

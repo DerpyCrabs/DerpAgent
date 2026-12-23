@@ -1,0 +1,106 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{LinearVec};
+import std.core.text.{slice_eq,slice_trim,slice_rfind_byte,slice_find_byte,parse_hex_u64,slice_starts_with,slice_ends_with};
+import std.linux.fs.{read_regular};
+import dbus.{DbusConnection,DbusMessage,Iter};
+import rune.wayland_data.{Mime};
+import t3.{Failure};
+import host.{now_ns};
+
+pub linear struct Attachment {pub name:StrBuf,pub bytes:StrBuf}
+impl Attachment {
+    pub fn dispose(own self) can(Alloc) {
+        let Attachment{name,bytes}=move self;(move name).dispose();(move bytes).dispose();
+    }
+    pub fn mime(self)->Slice[u8] {
+        let b=self.bytes.as_slice();
+        if b.len()>=8usize && b[0]==137u8 && slice_eq(b[1usize..4usize],"PNG") {return "image/png";}
+        if b.len()>3usize && b[0]==255u8 && b[1]==216u8 && b[2]==255u8 {return "image/jpeg";}
+        if b.len()>12usize && slice_starts_with(b,"RIFF") && slice_eq(b[8usize..12usize],"WEBP") {return "image/webp";}
+        if slice_starts_with(b,"GIF8") {return "image/gif";}
+        if slice_starts_with(b,"%PDF-") {return "application/pdf";}
+        if slice_ends_with(self.name.as_slice(),".txt") {return "text/plain";}
+        return "application/octet-stream";
+    }
+}
+pub fn attach(inout files:LinearVec[Attachment],name:Slice[u8],own bytes:StrBuf)->Result[(),Failure] can(Alloc) {
+    var file=Attachment{name:StrBuf.new(),bytes:move bytes};
+    file.name.append(name);
+    let limit=if slice_starts_with(file.mime(),"image/") {10485760usize} else {52428800usize};
+    if files.len()>=8usize || file.bytes.is_empty() || file.bytes.len()>limit {
+        (move file).dispose();return Err(Failure.File);
+    }
+    try files.push_or_dispose(move file) else |e| return Err(Failure.File);
+    return Ok(());
+}
+fn file_uri(inout files:LinearVec[Attachment],uri:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+    ensure(slice_starts_with(uri,"file:///"),Failure.File);
+    var path=StrBuf.new();defer (move path).dispose();
+    var i=7usize;
+    while i<uri.len() {
+        var b=uri[i];i+=1usize;
+        if b==37u8 {
+            ensure(uri.len()-i>=2usize,Failure.File);
+            b=(parse_hex_u64(uri[i..i+2usize]) ?? return Err(Failure.File)) as u8;i+=2usize;
+        }
+        ensure(b!=0u8,Failure.File);
+        let _=path.push_byte(b);
+    }
+    let p=path.as_slice();
+    let slash=slice_rfind_byte(p,47u8) ?? return Err(Failure.File);
+    let data=try read_regular(p,52428800usize) else |e| return Err(Failure.File);
+    return attach(inout files,p[slash+1usize..],move data);
+}
+pub fn pasted(inout files:LinearVec[Attachment],mime:Mime,data:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+    if mime==Mime.Uris || mime==Mime.Gnome {
+        var pos=0usize;
+        while pos<data.len() {
+            let end=pos+(slice_find_byte(data[pos..],10u8) ?? (data.len()-pos));
+            let uri=slice_trim(data[pos..end]);pos=end+1usize;
+            if slice_starts_with(uri,"file:///") {try file_uri(inout files,uri);}
+        }
+        return Ok(());
+    }
+    let bytes=try StrBuf.from_slice(data) else |e| return Err(Failure.File);
+    let name=match mime {Mime.Jpeg=>"Clipboard.jpg",Mime.Gif=>"Clipboard.gif",Mime.Webp=>"Clipboard.webp",_=>"Clipboard.png"};
+    return attach(inout files,name,move bytes);
+}
+pub fn choose(inout files:LinearVec[Attachment])->Result[(),Failure] can(Alloc,Ffi,Block) {
+    let bus=try DbusConnection.connect_session_private() else |e| return Err(Failure.File);
+    defer (move bus).dispose();
+    try bus.add_match("type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response'") else |e| return Err(Failure.File);
+    let msg=try DbusMessage.new_method_call("org.freedesktop.portal.Desktop","/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.FileChooser","OpenFile") else |e| return Err(Failure.File);
+    var writer=Iter.writer(msg);writer.append_str("");writer.append_str("Attach files");
+    var guard=writer.container();guard.open_dict();var opts=guard.cursor();opts.append_dict_bool("multiple",true);
+    (move guard).end(opts.finish());
+    let reply=try bus.send_with_reply(move msg,5000i32) else |e| return Err(Failure.File);
+    defer (move reply).dispose();
+    var it=Iter.reader(reply);var handle=StrBuf.new();defer (move handle).dispose();
+    ensure(it.read_object_path_into(inout handle),Failure.File);
+    let end=now_ns()+180000000000u64;
+    while now_ns()<end && bus.read_write(250i32) {
+        loop {
+            let signal=bus.pop() ?? break;defer (move signal).dispose();
+            if !slice_eq(signal.path(),handle.as_slice()) || !slice_eq(signal.member(),"Response") {continue;}
+            var r=Iter.reader(signal);
+            if r.read_u32_opt()!=Some(0u32) {return Ok(());}
+            var uris=LinearVec::[StrBuf].new();defer (move uris).dispose();
+            ensure(r.dict_get_str_array("uris",inout uris),Failure.File);
+            for i in 0usize..uris.len() {try file_uri(inout files,uris.at[i].as_slice());}
+            return Ok(());
+        }
+    }
+    return Err(Failure.File);
+}
+
+@test
+fn clipboard_file_limits() can(Panic,Alloc,Ffi,Block) {
+    var files=LinearVec::[Attachment].new();defer (move files).dispose();
+    assert(pasted(inout files,Mime.Png,"")==Err(Failure.File));
+    for _ in 0usize..8usize {assert(pasted(inout files,Mime.Gif,"GIF89a")==Ok(()));}
+    assert(files.len()==8usize && files.at[0].name.eq_slice("Clipboard.gif"));
+    assert(slice_eq(files.at[0].mime(),"image/gif"));
+    assert(pasted(inout files,Mime.Gif,"GIF89a")==Err(Failure.File));
+    assert(file_uri(inout files,"file:///bad%00name")==Err(Failure.File));
+}

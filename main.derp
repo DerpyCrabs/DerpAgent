@@ -1,0 +1,1179 @@
+import rune.scene.{ShadowSpec,ColorRgba};
+import voice.{Recorder};
+import std.core.text.{slice_trim,slice_find_byte,slice_starts_with,slice_ends_with,is_valid_utf8};
+import std.codec.json_dom.{JSON_OBJECT};
+import capture.{desktop,window,area};
+import files.{Attachment,attach,pasted,choose};
+import t3.{Client,Failure,result,finish,parse,send_frame};
+import http_client.{WebSocket,WebSocketMessage};
+import std.linux.reactor.{Cancellation};
+import std.linux.secret.{zeroize_strbuf};
+import std.linux.time.{deadline_after_ms};
+import std.linux.rand.{uuid_v4,UuidFormat};
+import std.codec.json_dom.{JsonWriter,JsonDoc};
+import std.alloc.str.{ StrBuf };
+import std.core.registration.{ Target };
+import std.core.text.{ slice_eq };
+import std.linux.time.{ monotonic };
+import ui.theme.{ BG, PANEL, RAISED, TEXT, MUTED, SUBTLE, ACCENT, ACCENT_INK, ERROR, ERROR_SOFT, LINE, EDGE, CONTROL_RADIUS, ITEM_RADIUS, SURFACE_RADIUS, HOVER, PRESS, CONTROL_NS };
+import ui.command_palette.{ search_begin, search_end, list_begin, option_begin, divider };
+import rune.{ Frame, Surface, Event, UiStyle, UiError };
+import rune.scene.{ TextRequest, TextStyle, TextWidth };
+import rune.scene.{ Size, Point, PlatformEvent, CornerRadii, FontWeight };
+import host.{Connection,now_ns};
+import icons.{Glyph,icon};
+import std.alloc.vec.{LinearVec};
+import std.core.text.{slice_contains_ascii_ci};
+import std.core.storage.{replace};
+import rune.wayland_data.{Mime};
+
+const WIDTH: f32 = 620.0f32;
+const INNER: f32 = 618.0f32;
+const ACCEPT_PROMPT: usize = 28usize;
+const ROW: usize = 32usize;
+
+// The thread and its predicted follow-up arrive on independent RPC streams.
+linear struct Prediction {
+    completed:StrBuf, run:StrBuf, text:StrBuf, dismissed:LinearVec[StrBuf],
+}
+impl Prediction {
+    fn new()->Prediction {
+        return Prediction{completed:StrBuf.new(),run:StrBuf.new(),text:StrBuf.new(),dismissed:LinearVec::[StrBuf].new()};
+    }
+    fn dispose(own self) can(Alloc) {
+        let Prediction{completed,run,text,dismissed}=move self;
+        (move completed).dispose();(move run).dispose();(move text).dispose();(move dismissed).dispose();
+    }
+    fn clear(inout self) {
+        self.completed.clear();self.run.clear();self.text.clear();
+    }
+    fn receive(inout self,doc:JsonDoc,item:u32) can(Alloc) {
+        self.run.clear();self.text.clear();
+        if doc.kind(item)!=JSON_OBJECT {return;}
+        let id=doc.obj_get_str_slice(item,"runId");
+        let text=slice_trim(doc.obj_get_str_slice(item,"text"));
+        if id.is_empty() || text.is_empty() {return;}
+        for i in 0usize..self.dismissed.len() {if self.dismissed.at[i].eq_slice(id) {return;}}
+        self.run.append(id);self.text.append(text);
+    }
+    fn dismiss(inout self) can(Alloc) {
+        if self.completed.is_empty() {return;}
+        if self.dismissed.len()>=64usize {
+            if let Some(old)=self.dismissed.remove(0usize) {(move old).dispose();}
+        }
+        var id=StrBuf.new();id.append(self.completed.as_slice());
+        let _=self.dismissed.push_or_dispose(move id);
+        self.run.clear();self.text.clear();
+    }
+    fn ready(self)->bool {
+        return !self.text.is_empty() && self.completed.eq_slice(self.run.as_slice());
+    }
+}
+
+linear struct Chat {
+    prediction:Prediction,
+    pairing:bool=false,
+    tip:usize=0usize,tip_until:u64=0u64,tip_width:f32=0.0f32,source:usize=18usize,
+    // Text slots 2–6 hold labels and state, 9–16 are attachment names.
+    // 17–272 hold pairs of labels, 274–401 row IDs, 402–529 row data and 530 the bubble.
+    fields:LinearVec[StrBuf],cmd:usize=0usize,scale:f32=1.0f32,
+    measure: bool = false, extra: f32 = 0.0f32,
+    targets: [Target; 160], draft: StrBuf, query: StrBuf,
+    dirty: bool = true, focus: bool = true, menu: bool = false, bottom: bool = false,
+    preferred: usize = 0usize, height: f32 = 160.0f32, hover: usize = 0usize,
+    selected: usize = 0usize, matches: usize = 0usize, reveal: bool = false, log_height: f32 = 100.0f32,
+}
+impl Chat {
+    fn offers_prompt(self)->bool {
+        return !self.pairing && !self.menu && self.draft.is_empty() && self.prediction.ready() &&
+            !self.is_field(3i32,"") && self.is_field(4i32,"") && self.is_field(6i32,"") && self.is_field(9i32,"");
+    }
+    fn copy(self,i:usize)->StrBuf can(Alloc) {var value=StrBuf.new();value.append(self.fields.at[i].as_slice());return move value;}
+    fn is_field(self,i:i32,value:Slice[u8])->bool {return slice_eq(self.fields.at[(i) as usize].as_slice(),value);}
+    fn set(inout self,i:i32,value:Slice[u8]) can(Alloc) {
+        let _=self.fields.with_mut::[()](i as usize,|inout b| {b.clear();b.append(value);});
+        self.dirty=true;
+    }
+    fn dispose(own self) can(Alloc) {
+        let Chat { prediction,pairing:_,tip:_,tip_until:_,tip_width:_,source:_,fields,cmd:_,scale:_,targets: _, draft, query, dirty: _, focus: _, menu: _, bottom: _, preferred: _, height: _, hover: _, selected: _, matches: _, reveal: _, log_height: _, measure: _, extra: _ } = move self;
+        (move prediction).dispose();(move fields).dispose(); (move draft).dispose(); (move query).dispose();
+    }
+}
+
+fn caption(f: Frame, text: Slice[u8], max: f32, color: u32, size: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.label_styled(text, UiStyle { font_size: size, line_height: 18.0f32, fg_rgba: color, max_width: Some(max), line_clamp: 1u8, ellipsis: true, ..default });
+}
+fn spacer(f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { flex_grow: 1.0f32, ..default }); return f.end();
+}
+fn bar(f: Frame, height: f32) -> Result[(), UiError] can(Alloc, Ffi) {
+    return f.begin_styled(UiStyle { dir: 1u8, align: 1u8, width: INNER, height: height, pad_x: 9.0f32, gap: 5.0f32, ..default });
+}
+fn action(f: Frame, scale:f32, t: Target, g: Glyph, name: Slice[u8], ink: u32, bg: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+    let send = t.slot() == 13usize;
+    let close = t.slot() == 1usize || (t.slot() >= 20usize && t.slot() < 28usize);
+    let sz = if t.slot() >= 20usize { 22.0f32 } else { 28.0f32 };
+    let st = UiStyle { width: sz, height: sz, radius: if send { 14.0f32 } else { CONTROL_RADIUS },
+        align: 1u8, justify: 1u8, bg_rgba: bg, focus_rgba: Some(ACCENT), focus_width: 1.0f32, hover_ms: 130u32, ..default };
+    if send && bg == RAISED { try f.disabled_button_begin(t, name, st); }
+    else { try f.hover_button_begin(t, name, st, if send { 0x7ec4ffffu32 } else if close { ERROR_SOFT } else { HOVER }, if send { 0x53a6f0ffu32 } else { PRESS }); }
+    try icon(f, scale, g, ink);
+    return f.end();
+}
+fn named(f: Frame, scale:f32, t: Target, g: Glyph, name: Slice[u8], color: u32, arrow: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hover_button_begin(t, name, UiStyle { dir: 1u8, height: 28.0f32, gap: 5.0f32, pad_x: 6.0f32, align: 1u8,
+            radius: CONTROL_RADIUS, hover_ms: 130u32, focus_rgba: Some(ACCENT), focus_width: 1.0f32, ..default }, HOVER, PRESS);
+    try icon(f, scale, g, color);
+    try caption(f, name, 156.0f32, color, 13.0f32);
+    if arrow { try icon(f, scale, Glyph.ChevronDown, color); }
+    return f.end();
+}
+fn shortcut(f: Frame, key: Slice[u8], text: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.begin_styled(UiStyle { height: 19.0f32, pad_x: 6.0f32, radius: 5.0f32, border_width: 1.0f32, border_rgba: EDGE, bg_rgba: RAISED, align: 1u8, justify: 1u8, ..default });
+    try f.label_styled(key, UiStyle { font_size: 10.5f32, line_height: 13.0f32, font_weight: Some(FontWeight.Medium), fg_rgba: TEXT, ..default });
+    try f.end();
+    if !text.is_empty() { try caption(f, text, 135.0f32, MUTED, 11.5f32); }
+    return Ok(());
+}
+fn palette(inout s: Chat, f: Frame, active: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let projects = s.is_field(5i32, "projects");
+    let windows = s.is_field(5i32, "windows");
+    let context = s.is_field(5i32, "context");
+    let placeholder = if projects { if active { "Project for a new chat…" } else { "Search projects…" } } else if windows { "Choose a window…" } else if context { "Add context…" } else { "Search chats…" };
+    let q = s.query.as_slice();
+    var found = [0usize; 128];
+    var n = 0usize;
+    for i in 0usize..128usize {
+        let col = 17i32 + 2i32 * (i as i32);
+        if s.is_field(col, "") { break; }
+        if !slice_contains_ascii_ci(s.fields.at[(col) as usize].as_slice(),q) && (projects || !slice_contains_ascii_ci(s.fields.at[(col + 1i32) as usize].as_slice(),q)) { continue; }
+        found[n] = i; n = n + 1usize;
+    }
+    s.matches = n;
+    if s.selected >= n { s.selected = 0usize; }
+    let visible = if n == 0usize { 1usize } else if n > 8usize { 8usize } else { n };
+    let height = 10.0f32 + 36.0f32 * (visible as f32);
+    s.height = height + 78.0f32;
+    try search_begin(f, INNER, 15.0f32);
+    try icon(f, s.scale, Glyph.Search, MUTED);
+    try search_end(f, INNER, 560.0f32, s.targets[14], placeholder, q, placeholder, true);
+    let scroll = s.targets[15];
+    try list_begin(f, scroll, INNER, height);
+    if n == 0usize { try caption(f, "No matches", 556.0f32, MUTED, 13.0f32); }
+    for j in 0usize..n {
+        let i = found[j];
+        let title_buf=s.copy((17i32 + 2i32 * (i as i32)) as usize);defer (move title_buf).dispose();let title=title_buf.as_slice();
+        let body_buf=s.copy((18i32 + 2i32 * (i as i32)) as usize);defer (move body_buf).dispose();let body=body_buf.as_slice();
+        let selected = j == s.selected;
+        let fill = if selected { 0x68b9ff29u32 } else if s.hover == ROW + i { HOVER } else { 0u32 };
+        try option_begin(f, s.targets[ROW + i], title, INNER - 12.0f32, 34.0f32, fill, false, false);
+        let glyph = if context { match i { 0usize => Glyph.AppWindow, 1usize => Glyph.Scan, 2usize => Glyph.Layers, 3usize => Glyph.FilePlus, 4usize => Glyph.Text, _ => Glyph.ClipboardPaste } }
+        else if projects { Glyph.Folder } else if windows { Glyph.AppWindow } else { Glyph.History };
+        try icon(f, s.scale, glyph, if selected { ACCENT } else { MUTED });
+        try f.label_styled(title, UiStyle { font_size: 13.0f32, line_height: 18.0f32, fg_rgba: TEXT,
+                font_weight: Some(if selected { FontWeight.Medium } else { FontWeight.Regular }), max_width: Some(if projects { 510.0f32 } else { 390.0f32 }), line_clamp: 1u8, ellipsis: true, ..default });
+        try spacer(f);
+        if projects { if !body.is_empty() { try icon(f, s.scale, Glyph.Check, ACCENT); } }
+        else if context { try shortcut(f, body, ""); }
+        else { try caption(f, body, 142.0f32, MUTED, 12.0f32); }
+        try f.end();
+    }
+    try f.end(); try f.scroll_end();
+    s.preferred = if n > 0usize { found[s.selected] + ROW } else { 0usize };
+    if s.bottom || s.reveal {
+        let pos = (s.selected as f32) * 36.0f32;
+        var offset = 0.0f32;
+        if !s.bottom { if let Some(p) = f.scroll_position(scroll) { offset = p.offset; } }
+        if pos < offset { offset = pos; } else if pos + 46.0f32 > offset + height { offset = pos + 46.0f32 - height; }
+        try f.scroll_to(scroll, offset); s.bottom = false; s.reveal = false;
+    }
+    try divider(f, INNER, LINE);
+    try f.begin_styled(UiStyle { dir: 1u8, align: 1u8, width: INNER, height: 35.0f32, bg_rgba: BG, gap: 7.0f32, pad_x: 14.0f32,
+            radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 13.0f32, bottom_right: 13.0f32 }), ..default });
+    if n > 0usize { try shortcut(f, "↑ ↓", "Navigate"); try shortcut(f, "↵", "Select"); }
+    try spacer(f); try shortcut(f, "Esc", "Back"); try f.end();
+    return Ok(());
+}
+fn conversation(inout s: Chat, f: Frame, settled: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+    let t = s.targets;
+    let title_buf=s.copy((3i32) as usize);defer (move title_buf).dispose();let title=title_buf.as_slice();
+    try bar(f, 42.0f32);
+    if s.is_field(18i32, title) {
+        try named(f, s.scale, t[3], Glyph.History, "Chat history", MUTED, false);
+    } else {
+        try action(f, s.scale, t[3], Glyph.History, "History", MUTED, 0u32);
+        try caption(f, title, 324.0f32, TEXT, 13.0f32);
+    }
+    try spacer(f);
+    try named(f, s.scale, t[5], if settled { Glyph.Undo2 } else { Glyph.Check }, if settled { "Unsettle" } else { "Settle" }, if settled { ACCENT } else { MUTED }, false);
+    try action(f, s.scale, t[4], Glyph.Pencil, "New chat", MUTED, 0u32);
+    try action(f, s.scale, t[1], Glyph.Close, "Hide", MUTED, 0u32);
+    try f.end(); try divider(f, INNER, LINE);
+    try f.scroll_begin(t[16], UiStyle { width: INNER, height: s.log_height, overlay_scrollbar: true, scrollbar_rgba: Some(EDGE), ..default });
+    try f.anchor_begin(t[19], UiStyle { width: INNER, gap: 10.0f32, pad_x: 15.0f32, pad_y: 12.0f32, ..default });
+    var last = 0i32;
+    for i in 0i32..18i32 {
+        if s.is_field(17i32 + 2i32 * i, "") { break; }
+        if s.is_field(17i32 + 2i32 * i, "T3 Code") { last = i + 1i32; }
+    }
+    for i in 0i32..18i32 {
+        if s.is_field(17i32 + 2i32 * i, "") { break; }
+        let user = s.is_field(17i32 + 2i32 * i, "You");
+        let body_buf=s.copy((18i32 + 2i32 * i) as usize);defer (move body_buf).dispose();let body=body_buf.as_slice();
+        if user {
+            try f.begin_styled(UiStyle { dir: 1u8, width: 588.0f32, justify: 2u8, ..default });
+            try f.begin_styled(UiStyle { pad_x: 12.0f32, pad_y: 7.0f32, bg_rgba: RAISED, radius: 12.0f32, ..default });
+            try f.label_styled(body, UiStyle { font_size: 14.0f32, line_height: 20.0f32, max_width: Some(487.0f32), fg_rgba: TEXT, ..default });
+            try f.end(); try f.end();
+        } else {
+            try f.begin_styled(UiStyle { width: 588.0f32, dir: 1u8, gap: 10.0f32, align: 0u8, ..default });
+            try f.label_styled(body, UiStyle { font_size: 14.0f32, line_height: 21.0f32, width: 550.0f32, fg_rgba: TEXT, ..default });
+            if last == i + 1i32 { try action(f, s.scale, t[12], Glyph.Copy, "Copy response", MUTED, 0u32); }
+            try f.end();
+        }
+    }
+    try f.end(); try f.scroll_end();
+    if s.bottom { try f.scroll_to(t[16], 10000000.0f32); s.bottom = false; }
+    return divider(f, INNER, LINE);
+}
+fn attachments(s: Chat, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    try f.hscroll_begin(s.targets[17], UiStyle { width: INNER, pad_x: 15.0f32, dir: 1u8, gap: 6.0f32, height: 34.0f32, align: 1u8, ..default });
+    for i in 0usize..8usize {
+        let file_buf=s.copy((9i32 + i as i32) as usize);defer (move file_buf).dispose();let file=file_buf.as_slice();
+        if file.is_empty() { break; }
+        try f.begin_styled(UiStyle { height: 28.0f32, dir: 1u8, align: 1u8, pad_x: 4.0f32, gap: 4.0f32, radius: ITEM_RADIUS, bg_rgba: RAISED, ..default });
+        try icon(f, s.scale, Glyph.File, MUTED);
+        try caption(f, file, 140.0f32, TEXT, 12.0f32);
+        try action(f, s.scale, s.targets[20usize + i], Glyph.Close, "Remove attachment", MUTED, 0u32);
+        try f.end();
+    }
+    return f.scroll_end();
+}
+const BUBBLE_SPACE:f32=54.0f32;
+fn bubble(s:Chat,f:Frame,top:f32)->Result[(),UiError] can(Alloc,Ffi) {
+    let width=s.tip_width;
+    let anchor=f.bounds(s.targets[s.tip]);
+    var center=563.0f32;
+    if let Some(b)=anchor {center=b.x+b.width*0.5f32;}
+    let x=max(10.0f32,min(WIDTH-width-10.0f32,center-width*0.5f32));
+    let msg=s.copy(530usize);defer (move msg).dispose();
+    try f.begin_styled(UiStyle{absolute:Some(Point{x:x,y:top+10.0f32}),width:width,height:32.0f32,
+        align:1u8,justify:1u8,bg_rgba:RAISED,border_rgba:EDGE,border_width:1.0f32,radius:9.0f32,
+        shadow:Some(ShadowSpec{offset:Point{x:0.0f32,y:3.0f32},blur:8.0f32,spread:0.0f32,inset:false,color:ColorRgba.from_srgb(0x00000055u32)}),..default});
+    try caption(f,msg.as_slice(),width-14.0f32,TEXT,12.5f32);try f.end();
+    for i in 0usize..7usize {
+        let half=i as f32+1.0f32;
+        try f.begin_styled(UiStyle{absolute:Some(Point{x:center-half,y:top+5.0f32+i as f32}),width:half*2.0f32,height:1.0f32,
+            bg_rgba:RAISED,..default});try f.end();
+    }
+    return Ok(());
+}
+fn prompt_hint(s:Chat,f:Frame)->Result[(),UiError] can(Alloc,Ffi) {
+    try f.begin_styled(UiStyle{absolute:Some(Point{x:16.0f32,y:13.0f32}),dir:1u8,height:22.0f32,
+        align:1u8,gap:8.0f32,..default});
+    try f.label_styled(s.prediction.text.as_slice(),UiStyle{font_size:16.0f32,line_height:22.0f32,
+        fg_rgba:MUTED,max_width:Some(528.0f32),line_clamp:1u8,ellipsis:true,..default});
+    try f.hover_button_begin(s.targets[ACCEPT_PROMPT],"Use suggested prompt",UiStyle{height:20.0f32,pad_x:6.0f32,
+        align:1u8,justify:1u8,border_width:1.0f32,border_rgba:EDGE,radius:5.0f32,
+        bg_rgba:RAISED,hover_ms:130u32,..default},HOVER,PRESS);
+    try f.label_styled("⇥ Tab",UiStyle{font_size:11.5f32,line_height:14.0f32,
+        font_weight:Some(FontWeight.Medium),fg_rgba:if s.hover==ACCEPT_PROMPT {TEXT} else {MUTED},..default});
+    try f.end();
+    return f.end();
+}
+fn view(inout s: Chat, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+    let t = s.targets;
+    let active = !s.pairing && !s.is_field(3i32, "");
+    let settled = s.is_field(6i32, "settled");
+    let running = s.is_field(6i32, "record");
+    let busy = s.is_field(6i32, "busy");
+    let has_file = !s.is_field(9i32, "");
+    let show_status = s.is_field(4i32, "Respond in T3 Code");
+    let extra = s.extra;
+    let h = if s.pairing {92.0f32} else {92.0f32 + extra + (if active { 44.0f32 + s.log_height } else { 0.0f32 }) + (if has_file { 34.0f32 } else { 0.0f32 }) + (if show_status { 23.0f32 } else { 0.0f32 })};
+    let notice= !s.menu && s.tip!=0usize && s.tip_width>0.0f32;
+    s.height=h+(if notice {BUBBLE_SPACE} else {0.0f32});
+    try f.begin_styled(UiStyle{width:WIDTH,..default});
+    try f.begin_styled(UiStyle { width: WIDTH, pad_x: 1.0f32, pad_y: 1.0f32, bg_rgba: PANEL, border_width: 1.0f32, border_rgba: 0xffffff29u32,
+            radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: SURFACE_RADIUS, bottom_right: SURFACE_RADIUS }), ..default });
+    if s.pairing {
+        try bar(f,44.0f32);
+        try caption(f,"Connect to T3 Code",360.0f32,TEXT,16.0f32);
+        try spacer(f);
+        try action(f,s.scale,t[1],Glyph.Close,"Hide",MUTED,0u32);
+        try f.end();
+        try bar(f,46.0f32);
+        try caption(f,"Settings → Sharing & access → Create pairing link",425.0f32,MUTED,13.0f32);
+        try spacer(f);
+        try named(f,s.scale,t[10],Glyph.ClipboardPaste,"Paste code",ACCENT,false);
+        try f.end();
+    } else if s.menu { try palette(inout s, f, active); }
+    else {
+        s.preferred = 0usize;
+        if active { try conversation(inout s, f, settled); }
+        try f.begin_styled(UiStyle { width: INNER, dir: 1u8, align: 0u8, ..default });
+        let input = UiStyle { width: if active { INNER } else { INNER - 37.0f32 }, height: 48.0f32 + extra, font_size: 16.0f32, line_height: 22.0f32, fg_rgba: TEXT, bg_rgba: PANEL, pad_x: 15.0f32, pad_y: 13.0f32,
+            radii: Some(CornerRadii { top_left: 0.0f32, top_right: 0.0f32, bottom_left: 0.0f32, bottom_right: 0.0f32 }),
+            focus_rgba: Some(0u32), placeholder_rgba: Some(MUTED), ..default };
+        let offer=s.offers_prompt();
+        try f.multiline_input(t[0], s.draft.as_slice(), if offer { "" } else if active { "Reply…" } else { "Ask T3 Code…" }, input);
+        if offer {try prompt_hint(s,f);}
+        if !active {
+            try f.begin_styled(UiStyle { height: 48.0f32, justify: 1u8, ..default });
+            try action(f, s.scale, t[1], Glyph.Close, "Hide", MUTED, 0u32);
+            try f.end();
+        }
+        try f.end();
+        if has_file { try attachments(s, f); }
+        let status_buf=s.copy(4);defer (move status_buf).dispose();let status=status_buf.as_slice();
+        if show_status {
+            try f.begin_styled(UiStyle { width: INNER, height: 23.0f32, pad_x: 15.0f32, ..default });
+            try caption(f, status, 585.0f32, MUTED, 12.0f32);
+            try f.end();
+        }
+        try bar(f, 42.0f32);
+        let project_buf=s.copy((2i32) as usize);defer (move project_buf).dispose();let project=project_buf.as_slice();
+        try named(f, s.scale, t[18], Glyph.Plus, "Add context", MUTED, false);
+        try f.begin_styled(UiStyle { width: 1.0f32, height: 14.0f32, bg_rgba: LINE, ..default }); try f.end();
+        try named(f, s.scale, t[2], Glyph.Folder, project, MUTED, true);
+        try spacer(f);
+        if !show_status && !s.is_field(4i32, "Loading…") && !status.is_empty() { try caption(f, status, 148.0f32, MUTED, 12.0f32); }
+        if !active { try action(f, s.scale, t[3], Glyph.History, "History", MUTED, 0u32); }
+        try action(f, s.scale, t[11], if running { Glyph.Stop } else { Glyph.Mic }, if running {"Stop and transcribe"} else {"Dictate"}, if running { ERROR } else if notice && s.tip==11usize { ACCENT } else { TEXT }, if running { ERROR_SOFT } else if notice && s.tip==11usize {0x68b9ff20u32} else { 0u32 });
+        let ready = (!s.draft.is_empty() || has_file) && !busy && !running;
+        try action(f, s.scale, t[13], Glyph.ArrowUp, "Send", if ready { ACCENT_INK } else { SUBTLE }, if ready { ACCENT } else { RAISED });
+        try f.end();
+    }
+    try f.end();
+    if notice {try bubble(s,f,h);}
+    if s.focus { f.focus(if s.pairing { t[10] } else if s.menu { t[14] } else { t[0] }); s.focus = false; }
+    return f.end();
+}
+fn dispatch(inout s: Chat, f: Frame, e: Event) -> Result[(), UiError] can(Alloc, Ffi) {
+    var cmd = 0usize;
+    match e {
+        Event.Start => {},
+        Event.Poll => { if !s.dirty { return Ok(()); } },
+        Input(v) => {
+            if !s.is_field(6i32,"record") {s.tip=0usize;}
+            if v.id == s.targets[14].id() { s.query.clear(); s.query.append(v.value); s.bottom = true; s.selected = 0usize; }
+            else { s.draft.clear(); s.draft.append(v.value); s.measure = true; }
+        },
+        Hover(id, _, _) => {
+            var next = 0usize;
+            for t in s.targets[..] { if id == t.id() { next = t.slot(); break; } }
+            if s.hover == next { return Ok(()); }
+            s.hover = next;
+        },
+        Event.PointerLeave => { s.hover = 0usize; },
+        Press(id) => { for t in s.targets[..] { if id == t.id() { cmd = t.slot(); break; } } },
+        Submit(_) => { cmd = s.preferred; },
+        KeyDown(sym, mods) => {
+            // An exclusive layer receives the chord directly while open.
+            if sym == 32u32 && mods == 8u32 {
+                f.consume_key();
+                s.cmd=1usize;
+                return Ok(());
+            }
+            if s.menu && (sym == 65362u32 || sym == 65364u32) && s.matches > 0usize {
+                if sym == 65362u32 { s.selected = (s.selected + s.matches - 1usize) % s.matches; }
+                else { s.selected = (s.selected + 1usize) % s.matches; }
+                s.reveal = true; f.consume_key(); return view(inout s, f);
+            }
+            if mods==0u32 && s.offers_prompt() && f.focused_id()==Some(s.targets[0].id()) {
+                if sym==65307u32 {
+                    f.consume_key();s.prediction.dismiss();
+                    return view(inout s,f);
+                }
+                if sym==65289u32 || sym==65363u32 {cmd=ACCEPT_PROMPT;}
+            }
+            if sym == 65307u32 { cmd = 1usize; }
+            else if mods == 9u32 && sym == 115u32 { cmd = 8usize; }
+            else if mods == 2u32 {
+                cmd = match sym { 104u32 => 3usize, 110u32 => 4usize, 111u32 => 6usize, 109u32 => 11usize, 112u32 => 2usize, 118u32 => 10usize, 107u32 => 18usize, 101u32 => 5usize, _ => 0usize };
+            } else if mods == 3u32 {
+                cmd = match sym { 119u32 => 7usize, 115u32 => 8usize, 111u32 => 9usize, 99u32 => 12usize, 118u32 => 19usize, _ => 0usize };
+            } else if (sym == 65293u32 || sym == 65421u32) && mods == 0u32 && f.focused_id() == Some(s.targets[0].id()) { cmd = if s.is_field(6i32, "record") { 11usize } else { 13usize }; }
+            if cmd == 0usize { return Ok(()); }
+            f.consume_key();
+        },
+        _ => return Ok(()),
+    }
+    if cmd==ACCEPT_PROMPT {
+        if s.offers_prompt() {
+            try f.replace_selection(s.targets[0],s.prediction.text.as_slice(),inout s.draft);
+            s.measure=true;s.focus=true;
+        }
+        return view(inout s,f);
+    }
+    if cmd != 0usize {
+        if cmd == 13usize {
+            if !s.menu && !s.is_field(6i32, "busy") && !s.is_field(6i32, "record") { s.cmd=cmd; }
+        } else { s.cmd=cmd; }
+        return Ok(());
+    }
+    s.dirty = false;
+    return view(inout s, f);
+}
+fn context(inout s:Chat) can(Alloc) {
+    s.set(5i32,"context");
+    var i=17i32;
+    for label in ["Capture current window","Ctrl+Shift+W","Select screen area","Win+Shift+S","Choose another window…","Ctrl+Shift+O","Attach files…","Ctrl+O","Insert selected text","Ctrl+Shift+V","Paste from clipboard","Ctrl+V",""] {
+        s.set(i,label);i+=1i32;
+    }
+}
+
+fn sync_files(inout s:Chat,files:LinearVec[Attachment]) can(Alloc) {
+    for i in 0usize..8usize {
+        if i<files.len() {s.set(9i32+i as i32,files.at[i].name.as_slice());}
+        else {s.set(9i32+i as i32,"");}
+    }
+}
+fn error(inout s:Chat,text:Slice[u8]) can(Alloc,Ffi) {
+    s.tip=s.source;s.tip_width=0.0f32;s.tip_until=now_ns()+3800000000u64;
+    s.set(530i32,text);
+}
+// The shell snapshot is in creation order. Keep the 100 most recently updated top-level chats.
+fn newer(a:Slice[u8],b:Slice[u8])->bool {
+    for i in 0usize..min(a.len(),b.len()) {if a[i]!=b[i] {return a[i]>b[i];}}
+    return a.len()>b.len();
+}
+fn recent(doc:JsonDoc,arr:u32)->[u32;100] {
+    var rows=[u32.MAX;100];
+    var cursor=doc.array_first_child(arr);
+    while let Some(item)=cursor {
+        cursor=doc.node_next_sibling(item);
+        let lineage=doc.obj_get(item,"lineage") ?? u32.MAX;
+        if slice_eq(doc.obj_get_str_slice(lineage,"relationshipToParent"),"subagent") ||
+            !doc.obj_get_str_slice(item,"archivedAt").is_empty() {continue;}
+        let time=doc.obj_get_str_slice(item,"updatedAt");
+        var pos=0usize;
+        while pos<100usize && rows[pos]!=u32.MAX && !newer(time,doc.obj_get_str_slice(rows[pos],"updatedAt")) {pos+=1usize;}
+        if pos==100usize {continue;}
+        var j=99usize;
+        while j>pos {rows[j]=rows[j-1usize];j-=1usize;}
+        rows[pos]=item;
+    }
+    return rows;
+}
+// The menu uses the same rows as the conversation, so retain the thread independently.
+linear struct Conversation {
+    project:StrBuf,thread:StrBuf,model:StrBuf,request:StrBuf,answer:StrBuf,
+    count:i32=0i32,settled:bool=false,reconnect_at:u64=0u64,
+}
+impl Conversation {
+    fn new()->Conversation {
+        return Conversation{project:StrBuf.new(),thread:StrBuf.new(),model:StrBuf.new(),
+            request:StrBuf.new(),answer:StrBuf.new(),..default};
+    }
+    fn dispose(own self) can(Alloc) {
+        let Conversation{project,thread,model,request,answer,count:_,settled:_,reconnect_at:_}=move self;
+        (move project).dispose();(move thread).dispose();(move model).dispose();
+        (move request).dispose();(move answer).dispose();
+    }
+    fn reset(inout self,inout s:Chat) can(Alloc) {
+        s.prediction.clear();
+        self.count=0i32;self.thread.clear();self.answer.clear();self.request.clear();self.settled=false;self.reconnect_at=0u64;
+        s.set(3i32,"");s.set(4i32,"");s.set(6i32,"");s.set(17i32,"");
+    }
+    fn listing(inout self,inout s:Chat,inout client:Client,projects:bool)->Result[(),Failure] can(Alloc,Ffi,Block) {
+        let doc=try client.shell();defer (move doc).dispose();
+        let arr=doc.obj_get(doc.root(),if projects {"projects"} else {"threads"}) ?? return Err(Failure.Response);
+        s.set(5i32,if projects {"projects"} else {"history"});
+        var i=0i32;
+        if projects {
+            s.set(17i32,"No project");s.set(18i32,if self.project.is_empty() {"Selected"} else {""});
+            s.set(274i32,"");s.set(402i32,"");i=1i32;
+        }
+        let rows=if projects {[u32.MAX;100]} else {recent(doc,arr)};
+        for n in 0usize..min(100usize,doc.array_len(arr)) {
+            let item=if projects {doc.array_get(arr,n) ?? break} else {rows[n]};
+            if item==u32.MAX {break;}
+            let name=doc.obj_get_str_slice(item,"title");
+            let id=doc.obj_get_str_slice(item,"id");
+            if name.is_empty() || id.is_empty() || !doc.obj_get_str_slice(item,"archivedAt").is_empty() ||
+               slice_ends_with(doc.obj_get_str_slice(item,"workspaceRoot"),"/.t3/scratch") {continue;}
+            s.set(17i32+i*2i32,name);
+            let selected=projects && self.project.eq_slice(id);
+            if selected {s.selected=i as usize;}
+            s.set(18i32+i*2i32,if projects {if selected {"Selected"} else {""}} else {doc.obj_get_str_slice(item,"status")});
+            s.set(274i32+i,id);
+            var value=StrBuf.new();defer (move value).dispose();
+            if projects {
+                if let Some(model)=doc.obj_get(item,"defaultModelSelection") {
+                    if doc.kind(model)==JSON_OBJECT {let _=doc.serialize(model,inout value);}
+                }
+            } else {value.append(doc.obj_get_str_slice(item,"projectId"));}
+            s.set(402i32+i,value.as_slice());i+=1i32;
+        }
+        s.set(17i32+i*2i32,"");
+        return Ok(());
+    }
+    fn select(inout self,inout s:Chat,index:usize) can(Alloc) {
+        let project=s.is_field(5i32,"projects");
+        let name=s.copy(17usize+index*2usize);defer (move name).dispose();
+        self.reset(inout s);
+        self.model.clear();self.project.clear();
+        if project {
+            self.project.append(s.fields.at[274usize+index].as_slice());
+            self.model.append(s.fields.at[402usize+index].as_slice());
+            s.set(2i32,if self.project.is_empty() {"No project"} else {name.as_slice()});
+        } else {
+            self.thread.append(s.fields.at[274usize+index].as_slice());
+            self.project.append(s.fields.at[402usize+index].as_slice());
+            s.set(2i32,if self.project.is_empty() {"No project"} else {"Project"});
+        }
+    }
+    fn message(inout self,inout s:Chat,doc:JsonDoc,row:u32) can(Alloc) {
+        let role=doc.obj_get_str_slice(row,"role");
+        let user=slice_eq(role,"user");
+        let id=doc.obj_get_str_slice(row,"id");
+        if id.is_empty() || (!user && !slice_eq(role,"assistant")) {return;}
+        let text=doc.obj_get_str_slice(row,"text");
+        if text.is_empty() && !user {return;}
+        var pos=0i32;
+        while pos<self.count && !s.is_field(274i32+pos,id) {pos+=1i32;}
+        if pos==18i32 {
+            for j in 0i32..17i32 {
+                for col in [17i32+2i32*j,18i32+2i32*j,274i32+j] {
+                    let copy=s.copy((col+(if col>=274i32 {1i32} else {2i32})) as usize);
+                    defer (move copy).dispose();s.set(col,copy.as_slice());
+                }
+            }
+            pos=17i32;
+        }
+        if pos==self.count {self.count+=1i32;}
+        s.set(274i32+pos,id);s.set(17i32+2i32*pos,if user {"You"} else {"T3 Code"});
+        s.set(18i32+2i32*pos,if text.is_empty() {"Attachment"} else {text});
+        s.set(17i32+2i32*self.count,"");
+        if !user {self.answer.clear();self.answer.append(text);}
+        s.bottom=true;
+    }
+    fn metadata(inout self,inout s:Chat,doc:JsonDoc,t:u32) can(Alloc) {
+        self.settled=slice_eq(doc.obj_get_str_slice(t,"settledOverride"),"settled");
+        s.set(3i32,doc.obj_get_str_slice(t,"title"));
+        s.set(6i32,if self.settled {"settled"} else {""});
+    }
+    fn status(inout self,inout s:Chat,doc:JsonDoc,run:u32) can(Alloc) {
+        let status=doc.obj_get_str_slice(run,"status");
+        s.prediction.completed.clear();
+        if slice_eq(status,"completed") {s.prediction.completed.append(doc.obj_get_str_slice(run,"id"));}
+        let working=slice_eq(status,"running") || slice_eq(status,"starting") || slice_eq(status,"preparing");
+        s.set(4i32,if working {"Working…"} else if slice_eq(status,"queued") {
+                if doc.obj_get_bool(run,"queueHeld") ?? false {"Queue paused"} else {"Queued"}
+            } else if slice_eq(status,"waiting") {"Respond in T3 Code"}
+            else if slice_eq(status,"failed") {"Run failed"} else {""});
+    }
+    fn update(inout self,inout s:Chat,doc:JsonDoc,item:u32)->Result[(),Failure] can(Alloc) {
+        let kind=doc.obj_get_str_slice(item,"kind");
+        if slice_eq(kind,"snapshot") {
+            let p=doc.obj_get(item,"projection") ?? return Err(Failure.Response);
+            let t=doc.obj_get(p,"thread") ?? return Err(Failure.Response);
+            ensure(self.thread.eq_slice(doc.obj_get_str_slice(t,"id")),Failure.Response);
+            self.metadata(inout s,doc,t);
+            self.count=0i32;self.answer.clear();s.set(17i32,"");s.set(4i32,"");
+            let runs=doc.obj_get(p,"runs") ?? return Err(Failure.Response);
+            s.prediction.completed.clear();
+            let total=doc.array_len(runs);
+            var remaining=total;
+            while remaining>0usize {
+                remaining-=1usize;
+                let last=doc.array_get(runs,remaining) ?? break;
+                let status=doc.obj_get_str_slice(last,"status");
+                if slice_eq(status,"rolled_back") || (slice_eq(status,"cancelled") && doc.obj_get_str_slice(last,"startedAt").is_empty()) {continue;}
+                self.status(inout s,doc,last);break;
+            }
+            let rows=doc.obj_get(p,"messages") ?? return Err(Failure.Response);
+            var cursor=doc.array_first_child(rows);
+            while let Some(row)=cursor {
+                self.message(inout s,doc,row);
+                cursor=doc.node_next_sibling(row);
+            }
+        } else if slice_eq(kind,"event") {
+            let ev=doc.obj_get(item,"event") ?? return Err(Failure.Response);
+            let t=doc.obj_get_str_slice(ev,"type");
+            let payload=doc.obj_get(ev,"payload") ?? return Ok(());
+            if slice_eq(t,"message.updated") {self.message(inout s,doc,payload);}
+            else if slice_eq(t,"run.updated") || slice_eq(t,"run.created") {self.status(inout s,doc,payload);}
+            else if slice_starts_with(t,"thread.") && self.thread.eq_slice(doc.obj_get_str_slice(payload,"id")) &&
+                doc.obj_get(payload,"title")!=None {self.metadata(inout s,doc,payload);}
+        }
+        return Ok(());
+    }
+    fn drain(inout self,inout s:Chat,inout ws:WebSocket)->Result[bool,Failure] can(Alloc,Ffi,Block) {
+        var changed=false;
+        for _ in 0usize..32usize {
+            let end=try deadline_after_ms(1000u64) else |e| return Err(Failure.Local);
+            let kind=try ws.receive(false,Cancellation.none(),Some(end)) else |e| return Err(Failure.Offline);
+            if kind==WebSocketMessage.Pending {break;}
+            ensure(kind==WebSocketMessage.Text,Failure.Offline);
+            let doc=try parse(ws.payload());defer (move doc).dispose();
+            let root=doc.root();
+            let id=doc.obj_get_str_slice(root,"requestId");
+            let tag=doc.obj_get_str_slice(root,"_tag");
+            if slice_eq(id,"2") {
+                if slice_eq(tag,"Exit") && (doc.obj_get_bool(result(doc),"promptSuggestionsEnabled") ?? false) {
+                    try Client.subscribe_prompt(inout ws,self.thread.as_slice());
+                }
+                continue;
+            }
+            let prediction=slice_eq(id,"3");
+            if prediction && slice_eq(tag,"Exit") {
+                s.prediction.clear();s.dirty=true;changed=true;continue;
+            }
+            ensure((prediction || slice_eq(id,"1")) && slice_eq(tag,"Chunk"),Failure.Response);
+            let arr=doc.obj_get(root,"values") ?? return Err(Failure.Response);
+            var cursor=doc.array_first_child(arr);
+            while let Some(item)=cursor {
+                if prediction {s.prediction.receive(doc,item);s.dirty=true;}
+                else {try self.update(inout s,doc,item);}
+                cursor=doc.node_next_sibling(item);
+            }
+            try send_frame(inout ws,if prediction {"{\"_tag\":\"Ack\",\"requestId\":\"3\"}"} else {"{\"_tag\":\"Ack\",\"requestId\":\"1\"}"});
+            changed=changed || s.dirty;
+        }
+        return Ok(changed);
+    }
+    fn organize(self,inout client:Client)->Result[(),Failure] can(Alloc,Ffi,Block) {
+        var id=StrBuf.new();defer (move id).dispose();
+        try uuid_v4(UuidFormat.Hyphenated,inout id) else |e| return Err(Failure.Local);
+        var w=JsonWriter.new();w.begin_object();w.field_str("threadId",self.thread.as_slice());
+        w.field_str("commandId",id.as_slice());w.field_str("type",if self.settled {"thread.unsettle"} else {"thread.settle"});
+        if self.settled {w.field_str("reason","user");}
+        w.end_object();
+        let args=try finish(move w);defer (move args).dispose();
+        let doc=try client.call("orchestration.dispatchCommand",args.as_slice());(move doc).dispose();return Ok(());
+    }
+    fn recent_model(inout self,inout client:Client,project:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        let doc=try client.shell();defer (move doc).dispose();
+        let arr=doc.obj_get(doc.root(),"threads") ?? return Err(Failure.Response);
+        let rows=recent(doc,arr);
+        for local in [true,false] {
+            for t in rows[..] {
+                if t==u32.MAX {break;}
+                if local && !slice_eq(project,doc.obj_get_str_slice(t,"projectId")) {continue;}
+                let model=doc.obj_get(t,"modelSelection") ?? continue;
+                if doc.kind(model)!=JSON_OBJECT {continue;}
+                self.model.clear();
+                try doc.serialize(model,inout self.model) else |e| return Err(Failure.Request);
+                return Ok(());
+            }
+        }
+        return Err(Failure.Request);
+    }
+    fn send(inout self,inout client:Client,text:Slice[u8],files:LinearVec[Attachment])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        let start=self.thread.is_empty();
+        var project=StrBuf.new();defer (move project).dispose();
+        if start {
+            if self.project.is_empty() {
+                let scratch=try client.call("projects.ensureScratch","{}");defer (move scratch).dispose();
+                project.append(scratch.obj_get_str_slice(result(scratch),"projectId"));
+                ensure(!project.is_empty(),Failure.Response);
+            } else {project.append(self.project.as_slice());}
+            if self.model.is_empty() {try self.recent_model(inout client,project.as_slice());}
+        }
+        if self.request.is_empty() {
+            try uuid_v4(UuidFormat.Hyphenated,inout self.request) else |e| return Err(Failure.Local);
+        }
+        var uploads=LinearVec::[StrBuf].new();defer (move uploads).dispose();
+        errdefer {
+            for j in 0usize..uploads.len() {
+                var discard=JsonWriter.new();discard.begin_object();discard.field_str("attachmentId",uploads.at[j].as_slice());discard.end_object();
+                if let Ok(body)=finish(move discard) {
+                    defer (move body).dispose();
+                    if let Ok(reply)=client.call("attachments.delete",body.as_slice()) {(move reply).dispose();}
+                }
+            }
+        }
+        for i in 0usize..files.len() {
+            var meta=JsonWriter.new();meta.begin_object();
+            attachment_meta(inout meta,files.at[i]);meta.end_object();
+            let body=try finish(move meta);defer (move body).dispose();
+            let doc=try client.call("attachments.createUploadUrl",body.as_slice());defer (move doc).dispose();
+            let id=doc.obj_get_str_slice(result(doc),"attachmentId");
+            ensure(!id.is_empty(),Failure.File);
+            let value=try StrBuf.from_slice(id) else |e| return Err(Failure.File);
+            try uploads.push_or_dispose(move value) else |e| return Err(Failure.File);
+            try client.upload(doc.obj_get_str_slice(result(doc),"relativeUrl"),files.at[i].mime(),files.at[i].bytes.as_slice());
+        }
+        var w=JsonWriter.new();w.begin_object();
+        var command=StrBuf.new();defer (move command).dispose();
+        command.append("derp-send-");command.append(self.request.as_slice());
+        w.field_str("commandId",command.as_slice());
+        if start {
+            // T3 claims pending uploads against the client-assigned thread before launching.
+            w.field_str("threadId",self.request.as_slice());
+            w.field_str("projectId",project.as_slice());
+            var title=text[..min(70usize,slice_find_byte(text,10u8) ?? text.len())];
+            while !title.is_empty() && !is_valid_utf8(title) {title=title[..title.len()-1usize];}
+            if title.is_empty() {w.field_str("title",files.at[0].name.as_slice());} else {w.field_str("title",title);}
+            w.field_raw("modelSelection",self.model.as_slice());
+            w.field_str("runtimeMode","approval-required");w.field_str("interactionMode","default");
+            w.field_raw("workspaceStrategy","{\"type\":\"root\"}");
+            w.begin_field_object("initialMessage");
+        } else {
+            w.field_str("type","message.dispatch");w.field_str("threadId",self.thread.as_slice());
+            w.field_str("createdBy","user");w.field_str("creationSource","web");
+            w.field_raw("dispatchMode","{\"type\":\"queue_after_active\"}");
+        }
+        if !start {w.field_str("messageId",self.request.as_slice());}
+        w.field_str("text",text);
+        w.begin_field_array("attachments");
+        for i in 0usize..files.len() {
+            w.begin_object();w.field_str("id",uploads.at[i].as_slice());attachment_meta(inout w,files.at[i]);w.end_object();
+        }
+        w.end_array();
+        if start {w.end_object();}
+        w.end_object();
+        let args=try finish(move w);defer (move args).dispose();
+        let doc=try client.call(if start {"orchestration.launchThread"} else {"orchestration.dispatchCommand"},args.as_slice());
+        defer (move doc).dispose();
+        if start {
+            self.thread.append(doc.obj_get_str_slice(result(doc),"threadId"));
+            ensure(!self.thread.is_empty(),Failure.Response);
+        }
+        self.request.clear();
+        return Ok(());
+    }
+}
+fn attachment_meta(inout w:JsonWriter,file:Attachment) can(Alloc) {
+    w.field_str("name",file.name.as_slice());w.field_str("mimeType",file.mime());w.field_usize("sizeBytes",file.bytes.len());
+    w.field_str("type",if slice_starts_with(file.mime(),"image/") {"image"} else {"file"});
+}
+
+// Fraction of the layer above the screen. Retarget from its current position
+// when the user reverses direction before a transition finishes.
+struct Slide {
+    since:u64,from:f32,closing:bool,
+}
+impl Slide {
+    fn offset(self,now:u64)->f32 {
+        let duration=if self.closing {CONTROL_NS} else {165000000u64};
+        let t=min(1.0f32,(now-self.since) as f32/duration as f32);
+        if self.closing {return self.from+(1.0f32-self.from)*t*t;}
+        let left=1.0f32-t;
+        return self.from*left*left*left;
+    }
+    fn reverse(self,now:u64)->Slide {
+        return Slide{since:now,from:self.offset(now),closing:!self.closing};
+    }
+}
+
+fn run() -> Result[(), UiError] can(Alloc, Ffi, Block,RawPtr) {
+    var client=try Client.new() else |e| return Err(UiError.Native);
+    defer (move client).dispose();
+    var recorder=Recorder.new();defer (move recorder).dispose();
+    var chat=Conversation.new();defer (move chat).dispose();
+    var monitor=StrBuf.new();defer (move monitor).dispose();
+    var focus=StrBuf.new();defer (move focus).dispose();
+    var files=LinearVec::[Attachment].new();defer (move files).dispose();
+    var c=Connection.new();
+    defer (move c).dispose();
+    defer c.stop();
+    ensure(c.start(),UiError.Native);
+    let first = Target.fresh(0usize) ?? return Err(UiError.Native);
+    var targets = [first; 160];
+    for i in 1usize..160usize { targets[i] = Target.fresh(i) ?? return Err(UiError.Native); }
+    var s = Chat { prediction:Prediction.new(),fields:LinearVec::[StrBuf].new(), targets: targets, draft: StrBuf.new(), query: StrBuf.new(), ..default };
+    defer (move s).dispose();
+    for i in 0usize..531usize {if let Err(_)=s.fields.push_or_dispose(StrBuf.new()) {return Err(UiError.Native);}}
+    s.set(2i32,"No project");s.pairing= !client.paired();
+    var scale=1.0f32;
+    var pane = try Surface::[Chat].new(Size { width: WIDTH, height: 160.0f32 }, scale, dispatch);
+    defer (move pane).dispose();
+
+    var stream:Option[WebSocket]=None;
+    defer {if let Some(ws)=move stream {(move ws).dispose();}}
+    var height=160.0f32;
+    var slide=Slide{since:0u64,from:1.0f32,closing:false};
+    var animate=false;
+    var redraw=false;
+    var refresh=false;
+    loop {
+        c.batch.clear();
+        let watching=c.surface!=0usize && !slide.closing && !s.menu && !recorder.active() && !chat.thread.is_empty() && client.paired();
+        if !watching || chat.reconnect_at!=0u64 {
+            if let Some(old)=replace(inout stream,None) {(move old).dispose();}
+        }
+        // Dictation temporarily suspends the thread stream. Both wake the same Wayland loop.
+        var activity_fd=recorder.fd();
+        var immediate=false;
+        if let Some(ws)=stream {
+            if let Some(fd)=ws.poll_fd() {activity_fd=fd;} else {immediate=true;}
+        }
+        let wait=if s.cmd!=0usize || refresh || immediate {0i32}
+            else if c.surface!=0usize && (animate || redraw || pane.animating()) {16i32}
+            else if recorder.active() {250i32}
+            else if c.surface!=0usize && (s.tip!=0usize || chat.reconnect_at!=0u64) && !s.menu {200i32}
+            else {-1i32};
+        ensure(c.poll(wait,activity_fd),UiError.Native);
+        var cmd=replace(inout s.cmd,0usize);
+        let toggle=replace(inout c.toggle,false);
+        if c.surface!=0usize && !slide.closing && (toggle || (cmd==1usize && !s.menu)) {
+            recorder.cancel();
+            if !c.dismiss() {c.hide();refresh=false;continue;}
+            slide=slide.reverse(now_ns());
+            animate=true;
+        } else if toggle {
+            s.prediction.clear();
+            s.tip=0usize;monitor.clear();focus.clear();
+            if let Ok(doc)=desktop("activewindow") {
+                defer (move doc).dispose();
+                monitor.append(doc.obj_get_str_slice(doc.root(),"monitor"));
+                if let Some(id)=doc.obj_get_u64(doc.root(),"id"){let _=focus.push_u64(id);}
+            }
+            if c.surface!=0usize && c.resume() {
+                slide=slide.reverse(now_ns());
+            } else {
+                if c.surface!=0usize {c.hide();}
+                ensure(c.open(monitor.as_slice(),620i32,92i32),UiError.Native);
+                slide=Slide{since:now_ns(),from:1.0f32,closing:false};
+            }
+            if s.is_field(6i32,"record") {s.set(4i32,"");s.set(6i32,"");}
+            if !chat.thread.is_empty() && !s.menu && client.paired() {chat.reconnect_at=now_ns()+250000000u64;}
+            s.focus=true;s.dirty=true;s.hover=0usize;refresh=true;
+            animate=true;cmd=0usize;
+        }
+        if slide.closing && c.surface!=0usize {
+            if now_ns()-slide.since>=CONTROL_NS {
+                c.hide();animate=false;redraw=false;refresh=false;continue;
+            }
+            cmd=0usize;
+            c.batch.clear();
+        }
+        var paste=StrBuf.new();defer (move paste).dispose();
+        var incoming=Mime.Utf8;
+        var dest=targets[0].id();
+        c.clipboard.pump(now_ns(),|mime,target,bytes| {
+            incoming=mime;paste.append(bytes);dest=target;
+        });
+        if s.pairing && !paste.is_empty() {
+            s.source=10usize;
+            match client.pair(paste.as_slice()) {
+                Ok(_)=>{s.pairing=false;s.tip=0usize;s.focus=true;},
+                Err(Failure.Offline)=>{error(inout s,"Open T3 Code and try again");},
+                Err(Failure.Pair)=>{error(inout s,"Copy the pairing code or link from T3 Code");},
+                Err(Failure.Local)=>{error(inout s,"Could not save your T3 session");},
+                Err(_)=>{error(inout s,"Create a new pairing link with chat access");},
+            }
+            zeroize_strbuf(inout paste);
+            s.dirty=true;refresh=true;
+        } else if !paste.is_empty() && incoming.file()!=None {
+            if let Err(_)=pasted(inout files,incoming,paste.as_slice()) {error(inout s,"Cannot attach clipboard contents");}
+            sync_files(inout s,files);refresh=true;
+        } else if !paste.is_empty() {
+            let range=c.batch.save(paste.as_slice());
+            c.batch.emit(PlatformEvent.Paste(dest,range));
+        }
+        if c.surface==0usize {if recorder.active() {recorder.cancel();}continue;}
+        if recorder.active() && cmd!=1usize {
+            if let Err(_)=recorder.pump() {
+                recorder.cancel();
+                s.set(6i32,"");s.set(4i32,"");
+                s.source=11usize;
+                error(inout s,"Recording stopped. Check your microphone.");
+                if cmd==11usize {cmd=0usize;}
+                refresh=true;
+            }
+        }
+        if cmd!=0usize {
+            if cmd>=ROW && s.is_field(5i32,"context") {
+                cmd=match cmd-ROW {0usize=>7usize,1usize=>8usize,2usize=>9usize,3usize=>6usize,4usize=>19usize,_=>10usize};
+            }
+            if recorder.active() && cmd!=11usize {continue;}
+            if s.pairing && cmd!=10usize {continue;}
+            let was_menu=s.menu;
+            if cmd>=ROW && (s.is_field(5i32,"projects") || s.is_field(5i32,"history")) {
+                chat.select(inout s,cmd-ROW);
+                cmd=1usize;
+            }
+            s.selected=0usize;
+            if cmd>=ROW && s.is_field(5i32,"windows") {
+                focus.clear();focus.append(s.fields.at[18usize+(cmd-ROW)*2usize].as_slice());cmd=7usize;
+            }
+            s.set(5i32,"");
+            s.tip=0usize;
+            s.source=match cmd {10usize=>10usize,2usize=>2usize,3usize=>3usize,5usize=>5usize,11usize=>11usize,13usize=>13usize,_=>18usize};
+            if cmd>=20usize && cmd<28usize {
+                if let Some(old)=files.remove(cmd-20usize) {(move old).dispose();}
+                sync_files(inout s,files);
+            }
+            if cmd==6usize || cmd==8usize {
+                c.hide();
+                if cmd==8usize {
+                    match area(inout c,monitor.as_slice()) {
+                        Ok(data)=>{if data.is_empty() {(move data).dispose();}
+                            else if let Err(_)=attach(inout files,"Selection.png",move data){error(inout s,"Could not attach the selected area");}},
+                        Err(_)=>{error(inout s,"Could not capture the selected area");},
+                    }
+                } else if let Err(_)=choose(inout files) {error(inout s,"Could not attach files");}
+                c.batch.clear();
+                ensure(c.open(monitor.as_slice(),620i32,height as i32),UiError.Native);
+                sync_files(inout s,files);
+            }
+            if cmd==7usize {
+                match window(focus.as_slice()) {
+                    Ok(data)=>{if let Err(_)=attach(inout files,"Window.png",move data) {error(inout s,"Could not attach this window");}},
+                    Err(_)=>{error(inout s,"Could not capture this window");},
+                }
+                sync_files(inout s,files);
+            }
+            if cmd==9usize {
+                if let Ok(doc)=desktop("clients") {
+                    defer (move doc).dispose();
+                    s.set(5i32,"windows");var i=17i32;
+                    for n in 0usize..min(128usize,doc.array_len(doc.root())) {
+                        let p=doc.array_get(doc.root(),n) ?? break;
+                        let id=doc.obj_get(p,"id") ?? continue;
+                        let title=doc.obj_get_str_slice(p,"title");
+                        if title.is_empty() {continue;}
+                        s.set(i,title);s.set(i+1i32,doc.raw_number_slice(id));i+=2i32;
+                    }
+                    s.set(i,"");
+                }
+            }
+            if cmd==2usize || cmd==3usize {
+                if let Err(_)=chat.listing(inout s,inout client,cmd==2usize) {error(inout s,"Could not load T3 Code");}
+            }
+            if cmd==4usize {chat.reset(inout s);}
+            if cmd==5usize && !chat.thread.is_empty() {
+                if let Err(_)=chat.organize(inout client) {
+                    if !chat.settled && (s.is_field(4i32,"Queued") || s.is_field(4i32,"Queue paused")) {
+                        error(inout s,"Send or remove queued messages in T3 before settling");
+                    } else {error(inout s,"Could not update this chat");}
+                }
+            }
+            if cmd==12usize && !chat.answer.is_empty() {c.clipboard.copy(chat.answer.as_slice());}
+            if cmd==11usize {
+                if recorder.active() {
+                    s.set(6i32,"");s.set(4i32,"");
+                    match recorder.finish(inout client) {
+                        Ok(transcript)=>{
+                            defer (move transcript).dispose();
+                            let range=c.batch.save(transcript.as_slice());
+                            c.batch.emit(PlatformEvent.Paste(targets[0].id(),range));
+                        },
+                        Err(_)=>{error(inout s,"Could not transcribe audio in T3 Code");},
+                    }
+                } else {
+                    match client.voice("") {
+                        Ok(state)=>{
+                            defer (move state).dispose();
+                            if state.eq_slice("missing-model") {error(inout s,"Choose a voice model in T3 Code");}
+                            else if !state.eq_slice("ready") {error(inout s,"Dictation is unavailable in T3 Code");}
+                            else if let Err(_)=recorder.start() {error(inout s,"Could not start recording");}
+                            else {
+                                s.set(6i32,"record");s.set(4i32,"");
+                                s.tip=11usize;s.tip_width=0.0f32;s.tip_until=u64.MAX;
+                                s.set(530i32,"Listening…   Enter to transcribe · Esc to cancel");
+                            }
+                        },
+                        Err(_)=>{error(inout s,"Could not reach T3 Code voice service");},
+                    }
+                }
+            }
+            if cmd==13usize && (!slice_trim(s.draft.as_slice()).is_empty() || files.len()>0usize) {
+                match chat.send(inout client,slice_trim(s.draft.as_slice()),files) {
+                    Ok(_)=>{
+                        s.prediction.dismiss();
+                        files.clear();sync_files(inout s,files);s.draft.clear();s.extra=0.0f32;
+                        s.set(4i32,"Working…");chat.reconnect_at=0u64;
+                    },
+                    Err(_)=>{error(inout s,"Could not send to T3 Code. Draft kept.");},
+                }
+            }
+            if cmd==18usize {context(inout s);}
+            if cmd==19usize && !c.clipboard.selected(targets[0].id(),now_ns()) {error(inout s,"Select text in a window first");}
+            if cmd==10usize {
+                if !s.pairing {s.source=18usize;}
+                if !c.clipboard.paste(targets[0].id()) {error(inout s,"Nothing to paste");}
+            }
+            s.menu= !s.is_field(5i32,"");s.focus=true;s.query.clear();s.bottom=true;refresh=true;
+            if was_menu && !s.menu && !chat.thread.is_empty() {s.set(17i32,"");chat.reconnect_at=0u64;}
+        }
+        if !slide.closing && !s.menu && !recorder.active() && !chat.thread.is_empty() && client.paired() {
+            if now_ns()>=chat.reconnect_at {
+                let opened=match replace(inout stream,None) {
+                    Some(ws)=>Ok(move ws),None=>{s.prediction.clear();s.dirty=true;client.subscribe(chat.thread.as_slice())},
+                };
+                chat.reconnect_at=0u64;
+                if let Ok(sock)=move opened {
+                    var ws=move sock;
+                    match chat.drain(inout s,inout ws) {
+                        Ok(changed)=>{
+                            if let Some(old)=replace(inout stream,Some(move ws)) {(move old).dispose();}
+                            refresh=refresh || changed;
+                        },
+                        Err(_)=>{(move ws).dispose();s.prediction.clear();chat.reconnect_at=now_ns()+3000000000u64;},
+                    }
+                } else {chat.reconnect_at=now_ns()+3000000000u64;}
+                if chat.reconnect_at!=0u64 {s.set(4i32,"Reconnecting…");refresh=true;}
+            }
+        }
+        if !client.paired() && !s.pairing {
+            chat.reconnect_at=0u64;
+            s.pairing=true;s.menu=false;s.focus=true;s.dirty=true;s.tip=0usize;refresh=true;
+        }
+        if !chat.request.is_empty() && cmd!=13usize && cmd!=0usize {chat.request.clear();}
+        if s.tip!=0usize && now_ns()>=s.tip_until {s.tip=0usize;s.dirty=true;refresh=true;}
+        if s.tip!=0usize && s.tip_width==0.0f32 {
+            let msg=s.copy(530usize);defer (move msg).dispose();
+            let fit=try pane.text_size(TextRequest{spans:[],text:msg.as_slice(),scale:scale,wrap:false,
+                width:TextWidth.Definite(560.0f32),style:TextStyle{size:12.5f32,line_height:18.0f32,
+                weight:FontWeight.Regular,tracking:0.0f32,..default}});
+            s.tip_width=min(590.0f32,fit.width+26.0f32);
+        }
+        let now=try monotonic() else |e| return Err(UiError.Native);
+        let rescaled=scale!=c.scale;
+        if rescaled {
+            scale=c.scale;s.scale=scale;s.dirty=true;s.measure= !s.draft.is_empty();
+            c.batch.emit(PlatformEvent.Resize(Size{width:WIDTH,height:height},scale));
+        }
+        if refresh || animate || redraw {c.batch.emit(PlatformEvent.RedrawRequested);}
+        if c.batch.events.len()==0usize || s.dirty {c.batch.emit(PlatformEvent.TimerDue);}
+        var changed=try pane.update(inout s,c.batch.events.as_slice(),c.batch.bytes.as_slice(),now);
+        if !chat.request.is_empty() && s.measure {chat.request.clear();}
+        if let Some(copy)=pane.clipboard() {c.clipboard.copy(copy);}
+        if let Some(id)=pane.paste_request() {let _=c.clipboard.paste(id);}
+        if s.measure {
+            s.measure = false;
+            pane.presented();
+            let size = try pane.text_size(TextRequest { spans: [], text: s.draft.as_slice(), scale: scale, wrap: true,
+                    width: TextWidth.Definite(if s.is_field(3i32, "") { 551.0f32 } else { 588.0f32 }), style: TextStyle { size: 16.0f32, line_height: 22.0f32,
+                        weight: FontWeight.Regular, tracking: 0.0f32, ..default } });
+            let extra = if size.height <= 22.0f32 { 0.0f32 } else if size.height >= 132.0f32 { 110.0f32 } else { size.height - 22.0f32 };
+            if extra != s.extra { s.extra = extra; s.dirty = true; }
+            let repaint = [PlatformEvent.RedrawRequested];
+            changed = try pane.update(inout s, repaint[..], "", now);
+        }
+        if (refresh || rescaled) && !s.menu {
+            if let Some(rect) = pane.bounds(targets[19].id()) {
+                let fit = if rect.height > 340.0f32 { 340.0f32 } else { rect.height };
+                if fit != s.log_height {
+                    s.log_height = fit; s.dirty = true; s.bottom = true;
+                    let relayout = [PlatformEvent.TimerDue];
+                    changed = try pane.update(inout s, relayout[..], "", now);
+                }
+            }
+        }
+        if height != s.height {
+            height = s.height;
+            let resize = [PlatformEvent.Resize(Size { width: WIDTH, height: height }, scale)];
+            changed = try pane.update(inout s, resize[..], "", now);
+        }
+        if changed {
+            let frame = try pane.pixels();
+            defer (move frame).dispose();
+            let pixels = frame.argb.as_slice();
+            let offset=slide.offset(now.as_ns());
+            let top= -(height*offset) as i32;
+            if !slide.closing {c.input_height((height-(if s.tip!=0usize && !s.menu {BUBBLE_SPACE} else {0.0f32})) as i32);}
+            redraw= !c.draw(pixels,frame.width as i32,frame.height as i32,WIDTH as i32,height as i32,top);
+            animate=slide.closing || offset>0.0f32;
+            pane.presented();
+        }
+        refresh=false;
+    }
+}
+fn main()->i32 can(Alloc,Ffi,Block) {
+    if let Err(e)=trust(RawPtr){run()} {return match e {UiError.Invalid=>2i32,UiError.Native=>3i32,UiError.Tree=>4i32,UiError.Duplicate=>5i32,_=>1i32};}
+    return 0i32;
+}
+
+@test
+fn reversible_slide() can(Panic) {
+    let enter=Slide{since:0u64,from:1.0f32,closing:false};
+    assert(enter.offset(0u64)==1.0f32 && enter.offset(165000000u64)==0.0f32);
+    let exit=enter.reverse(165000000u64);
+    let mid=exit.since+CONTROL_NS/2u64;
+    assert(exit.offset(mid)==0.25f32 && exit.offset(exit.since+CONTROL_NS)==1.0f32);
+    let reopen=exit.reverse(mid);
+    assert(reopen.offset(mid)==exit.offset(mid) && reopen.offset(mid+165000000u64)==0.0f32);
+    let early=enter.reverse(80000000u64);
+    assert(early.offset(early.since)==enter.offset(early.since));
+}
+
+@test
+fn transient_feedback() can(Panic,Alloc,Ffi) {
+    let first=Target.fresh(0usize) ?? panic("target");
+    var s=Chat{prediction:Prediction.new(),fields:LinearVec::[StrBuf].new(),targets:[first;160],draft:StrBuf.new(),query:StrBuf.new(),..default};
+    defer (move s).dispose();
+    for _ in 0usize..531usize {assert(s.fields.push_or_dispose(StrBuf.new())==Ok(()));}
+    s.source=11usize;s.draft.append("Draft");
+    error(inout s,"Choose a voice model in T3 Code");
+    assert(s.tip==11usize && s.tip_until>now_ns());
+    assert(s.is_field(4i32,"") && s.is_field(6i32,"") && s.draft.eq_slice("Draft"));
+}
+
+@test
+fn live_thread_events() can(Panic,Alloc) {
+    let first=Target.fresh(0usize) ?? panic("target");
+    var s=Chat{prediction:Prediction.new(),fields:LinearVec::[StrBuf].new(),targets:[first;160],draft:StrBuf.new(),query:StrBuf.new(),..default};
+    defer (move s).dispose();
+    for _ in 0usize..531usize {assert(s.fields.push_or_dispose(StrBuf.new())==Ok(()));}
+    var chat=Conversation.new();defer (move chat).dispose();
+    chat.thread.append("abc");
+    for frame in [
+        "{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"abc\",\"title\":\"Example\"},\"messages\":[{\"id\":\"u\",\"role\":\"user\",\"text\":\"Question\"}],\"runs\":[{\"status\":\"running\"}]}}",
+        "{\"kind\":\"event\",\"event\":{\"type\":\"message.updated\",\"payload\":{\"id\":\"m\",\"role\":\"assistant\",\"text\":\"Part\"}}}",
+        "{\"kind\":\"event\",\"event\":{\"type\":\"message.updated\",\"payload\":{\"id\":\"m\",\"role\":\"assistant\",\"text\":\"Partial response\"}}}",
+        "{\"kind\":\"event\",\"event\":{\"type\":\"thread.settled\",\"payload\":{\"id\":\"abc\",\"title\":\"Example\",\"settledOverride\":\"settled\"}}}",
+        "{\"kind\":\"event\",\"event\":{\"type\":\"run.updated\",\"payload\":{\"status\":\"completed\"}}}"
+    ] {
+        let doc=try parse(frame) else |e| panic("fixture");defer (move doc).dispose();
+        assert(chat.update(inout s,doc,doc.root())==Ok(()));
+    }
+    assert(chat.count==2i32 && s.is_field(18i32,"Question"));
+    assert(s.is_field(20i32,"Partial response") && chat.answer.eq_slice("Partial response"));
+    assert(s.is_field(21i32,"") && s.is_field(4i32,"") && chat.settled);
+    let paused=try parse("{\"status\":\"queued\",\"queueHeld\":true}") else |e| panic("queue");
+    defer (move paused).dispose();
+    chat.status(inout s,paused,paused.root());
+    assert(s.is_field(4i32,"Queue paused"));
+    let stale=try parse("{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"other\"}}}") else |e| panic("snapshot");
+    defer (move stale).dispose();
+    assert(chat.update(inout s,stale,stale.root())==Err(Failure.Response));
+}
+
+@test
+fn suggested_follow_up() can(Alloc,Panic) {
+    let first=Target.fresh(0usize) ?? panic("target");
+    var s=Chat{prediction:Prediction.new(),fields:LinearVec::[StrBuf].new(),targets:[first;160],draft:StrBuf.new(),query:StrBuf.new(),..default};
+    defer (move s).dispose();
+    for _ in 0usize..531usize {assert(s.fields.push_or_dispose(StrBuf.new())==Ok(()));}
+    var chat=Conversation.new();defer (move chat).dispose();
+    chat.thread.append("abc");
+    let suggestion=try parse("{\"runId\":\"r1\",\"text\":\" Add a test. \"}") else |e| panic("suggestion");
+    defer (move suggestion).dispose();
+    s.prediction.receive(suggestion,suggestion.root());
+    assert(!s.offers_prompt());
+    let snapshot=try parse("{\"kind\":\"snapshot\",\"projection\":{\"thread\":{\"id\":\"abc\",\"title\":\"Example\"},\"messages\":[],\"runs\":[{\"id\":\"r1\",\"status\":\"completed\"},{\"id\":\"r2\",\"status\":\"cancelled\",\"startedAt\":null}]}}") else |e| panic("snapshot");
+    defer (move snapshot).dispose();
+    assert(chat.update(inout s,snapshot,snapshot.root())==Ok(()));
+    assert(s.offers_prompt() && s.prediction.text.eq_slice("Add a test."));
+    s.draft.append("My own reply");assert(!s.offers_prompt());s.draft.clear();
+    s.set(9i32,"image.png");assert(!s.offers_prompt());s.set(9i32,"");
+    s.set(6i32,"record");assert(!s.offers_prompt());s.set(6i32,"");
+    s.menu=true;assert(!s.offers_prompt());s.menu=false;
+    let empty=try parse("null") else |e| panic("clear");
+    defer (move empty).dispose();
+    s.prediction.receive(empty,empty.root());assert(!s.offers_prompt());
+    s.prediction.receive(suggestion,suggestion.root());assert(s.offers_prompt());
+    let later=try parse("{\"id\":\"r3\",\"status\":\"completed\"}") else |e| panic("run");
+    defer (move later).dispose();
+    chat.status(inout s,later,later.root());assert(!s.offers_prompt());
+    assert(chat.update(inout s,snapshot,snapshot.root())==Ok(()));
+    s.prediction.dismiss();assert(!s.offers_prompt());
+    chat.reset(inout s);chat.thread.append("abc");
+    assert(chat.update(inout s,snapshot,snapshot.root())==Ok(()));
+    s.prediction.receive(suggestion,suggestion.root());assert(!s.offers_prompt());
+}
+
+@test
+fn recent_top_level_threads() can(Panic,Alloc) {
+    let doc=try parse("[{\"id\":\"a\",\"updatedAt\":\"2026-01\"},{\"id\":\"b\",\"updatedAt\":\"2026-04\",\"lineage\":{\"relationshipToParent\":\"subagent\"}},{\"id\":\"c\",\"updatedAt\":\"2026-03\"},{\"id\":\"d\",\"archivedAt\":\"2026-05\"}]") else |e| panic("history");
+    defer (move doc).dispose();
+    let rows=recent(doc,doc.root());
+    assert(slice_eq(doc.obj_get_str_slice(rows[0],"id"),"c"));
+    assert(slice_eq(doc.obj_get_str_slice(rows[1],"id"),"a") && rows[2]==u32.MAX);
+}

@@ -1,0 +1,218 @@
+import std.linux.proc.{Pipe};
+import std.linux.fd.{dup_cloexec};
+import rune.wl_protocol.{int_arg};
+import wayland_protocols.wl_protocols_gen.{zwp_primary_selection_device_v1_interface};
+// Based on DerpEcosystem's panel clipboard. Rune's data pipes are
+// nonblocking and share the poll loop with the layer surfaces.
+import std.alloc.str.{StrBuf};
+import std.core.storage.{replace};
+import std.linux.fd.{close_raw_fd};
+import std.linux.secret.{zeroize_strbuf};
+import rune.wayland_data.{Formats, Mime, Transfer, MAX_BYTES};
+import rune.wl_protocol.{core, create, destroy, obj, release_proxy, send, str_arg,
+    uint, wl_proxy_add_listener, wl_proxy_destroy, wl_proxy_get_version};
+
+// Pinned with the layer connection for the lifetime of every listener.
+pub linear struct SeatClipboard {
+    pub primary:usize,primary_device:usize,primary_offer:usize,primary_text:Option[Mime],
+    primary_events:[usize;2],primary_mimes:[usize;1],receiving:Option[Mime],
+    pub manager: usize, pub global_id: u32, device: usize, source: usize,
+    pub serial: Option[u32], text: StrBuf,
+    incoming: usize, formats: Formats, offer: usize, mime: Option[Mime],
+    read: Transfer, write: Transfer, target: u64,
+    device_events: [usize; 6], offer_events: [usize; 3], source_events: [usize; 6],
+}
+
+impl SeatClipboard {
+    pub fn new() -> SeatClipboard {
+        return SeatClipboard {
+            primary:0usize,primary_device:0usize,primary_offer:0usize,primary_text:None,
+            primary_events:[0usize;2],primary_mimes:[0usize;1],receiving:None,
+            manager: 0usize, global_id: 0u32, device: 0usize, source: 0usize,
+            serial: None, text: StrBuf.new(), incoming: 0usize, formats: Formats { ..default },
+            offer: 0usize, mime: None, read: Transfer.new(), write: Transfer.new(),
+            target: 0u64, device_events: [0usize; 6],
+            offer_events: [0usize; 3], source_events: [0usize; 6],
+        };
+    }
+    pub fn dispose(own self) can(Alloc, Ffi) {
+        let SeatClipboard {primary:_,primary_device:_,primary_offer:_,primary_text:_,primary_events:_,primary_mimes:_,receiving:_,manager:_, global_id:_, device:_, source:_, serial:_, text,
+            incoming:_, formats:_, offer:_, mime:_, read, write, target:_,
+            device_events:_, offer_events:_, source_events:_} = move self;
+        (move text).dispose();
+        (move read).dispose();
+        (move write).dispose();
+    }
+    pub fn connect(inout self, seat: usize) can(RawPtr, Ffi) {
+        if self.primary!=0usize && seat!=0usize && self.primary_device==0usize {
+            self.primary_events=[primary_offer as usize,primary_selection as usize];
+            self.primary_mimes=[primary_mime as usize];
+            self.primary_device=create(self.primary,1u32,zwp_primary_selection_device_v1_interface() as usize,1u32,[obj(0usize),obj(seat)]);
+            if self.primary_device!=0usize {let _=wl_proxy_add_listener(self.primary_device,raw_ptr(self.primary_events) as usize,raw_mut(inout self) as usize);}
+        }
+        if self.manager == 0usize || seat == 0usize || self.device != 0usize { return; }
+        self.device_events = [data_offer as usize, enter as usize, noop as usize, motion as usize,
+            noop as usize, selection as usize];
+        self.offer_events = [mime_type as usize, action as usize, action as usize];
+        self.source_events = [source_target as usize, source_send as usize, cancelled as usize,
+            noop as usize, noop as usize, action as usize];
+        let dev = create(self.manager, 1u32, core(c_literal("wl_data_device_interface")),
+            wl_proxy_get_version(self.manager), [obj(0usize), obj(seat)]);
+        if dev == 0usize { return; }
+        if wl_proxy_add_listener(dev, raw_ptr(self.device_events) as usize, raw_mut(inout self) as usize) != 0i32 {
+            release_proxy(dev, 2u32, 2u32);
+            return;
+        }
+        self.device = dev;
+    }
+    pub fn blur(inout self) can(RawPtr, Ffi) {
+        destroy(replace(inout self.primary_offer,0usize),1u32);
+        self.primary_text=None;
+        self.serial = None;
+        self.read.stop();
+        destroy(replace(inout self.offer, 0usize), 2u32);
+        self.mime = None;
+    }
+    fn release_source(inout self) can(RawPtr, Ffi, Alloc) {
+        destroy(replace(inout self.source, 0usize), 1u32);
+        zeroize_strbuf(inout self.text);
+    }
+    pub fn drop_seat(inout self) can(RawPtr, Ffi, Alloc) {
+        self.blur();
+        destroy(replace(inout self.primary_device,0usize),1u32);
+        self.write.stop();
+        self.release_source();
+        destroy(replace(inout self.incoming, 0usize), 2u32);
+        release_proxy(replace(inout self.device, 0usize), 2u32, 2u32);
+    }
+    pub fn disconnect(inout self) can(RawPtr, Ffi, Alloc) {
+        self.drop_seat();
+        destroy(replace(inout self.primary,0usize),2u32);
+        if self.manager != 0usize { wl_proxy_destroy(replace(inout self.manager, 0usize)); }
+        self.global_id = 0u32;
+    }
+    pub fn copy(inout self, data: Slice[u8]) can(RawPtr, Alloc, Ffi) {
+        let serial = self.serial ?? return;
+        if self.device == 0usize || data.is_empty() || data.len() > MAX_BYTES { return; }
+        let src = create(self.manager, 0u32, core(c_literal("wl_data_source_interface")),
+            wl_proxy_get_version(self.manager), [obj(0usize)]);
+        if src == 0usize { return; }
+        if wl_proxy_add_listener(src, raw_ptr(self.source_events) as usize, raw_mut(inout self) as usize) != 0i32 {
+            destroy(src, 1u32);
+            return;
+        }
+        self.release_source();
+        self.source = src;
+        if self.text.push_slice(data) != Ok(()) { self.release_source(); return; }
+        for mime in [Mime.Utf8, Mime.Plain, Mime.Legacy] {
+            send(src, 0u32, [str_arg(mime.name())]);
+        }
+        send(self.device, 1u32, [obj(src), uint(serial)]);
+    }
+    pub fn paste(inout self, target: u64)->bool can(RawPtr, Ffi) {
+        let mime = self.mime ?? return false;
+        self.read.stop();
+        if self.read.receive(self.offer, mime) {
+            self.receiving=Some(mime);
+            self.target = target;
+            return true;
+        }
+        return false;
+    }
+    pub fn selected(inout self,target:u64,now:u64)->bool can(Ffi,RawPtr) {
+        let mime=self.primary_text ?? return false;
+        if self.primary_offer==0usize {return false;}
+        let pipe=match Pipe.create() {Ok(x)=>move x,Err(_)=>return false};
+        defer (move pipe).close();
+        let file=pipe.read_borrow() ?? return false;
+        if file.set_nonblocking(true)!=Ok(()) {return false;}
+        let fd=match dup_cloexec(file) {Ok(x)=>move x,Err(_)=>return false};
+        self.read.stop();self.read.fd=(move fd).into_raw();self.read.due=now+5000000000u64;
+        self.receiving=Some(mime);self.target=target;
+        send(self.primary_offer,0u32,[str_arg(mime.name()),int_arg(pipe.write_fd())]);
+        return true;
+    }
+    pub fn fds(self) -> (i32, i32) { return (self.read.fd, self.write.fd); }
+    pub fn pump(inout self, now: u64, receive: inout scoped fn(Mime, u64, Slice[u8]) can(Alloc, Ffi)) can(Alloc, Ffi) {
+        if self.write.fd >= 0i32 {
+            if now >= self.write.due { self.write.stop(); } else { self.write.write_more(); }
+        }
+        if self.read.fd < 0i32 { return; }
+        if now >= self.read.due { self.read.stop(); return; }
+        let mime=self.receiving ?? return;
+        if let Some(ok) = self.read.read_more(mime.file()!=None) {
+            if ok && self.read.bytes.len() != 0usize { receive(mime, self.target, self.read.bytes.as_slice()); }
+            self.read.stop();
+        }
+    }
+}
+
+fn data_offer(p: *mut SeatClipboard, _dev: usize, offer: usize) can(Ffi) {
+    trust(RawPtr) {
+        destroy((*p).incoming, 2u32);
+        (*p).incoming = offer;
+        (*p).formats = Formats { ..default };
+        if wl_proxy_add_listener(offer, raw_ptr((*p).offer_events) as usize, p as usize) != 0i32 {
+            destroy(offer, 2u32);
+            (*p).incoming = 0usize;
+        }
+    }
+}
+fn mime_type(p: *mut SeatClipboard, offer: usize, name: *u8) can(Ffi) {
+    trust(RawPtr) {
+        if (*p).incoming == offer {
+            if let Some(mime) = Mime.parse(name) { (*p).formats.add(mime); }
+        }
+    }
+}
+fn selection(p: *mut SeatClipboard, _dev: usize, offer: usize) can(Ffi) {
+    trust(RawPtr) {
+        destroy((*p).offer, 2u32);
+        (*p).offer = 0usize;
+        (*p).mime = None;
+        if offer != 0usize && offer == (*p).incoming {
+            (*p).offer = offer;
+            (*p).incoming = 0usize;
+            (*p).mime = if (*p).formats.file!=None {(*p).formats.file} else {(*p).formats.text};
+        }
+    }
+}
+fn source_send(p: *mut SeatClipboard, src: usize, _mime: *u8, fd: i32) can(Alloc, Ffi) {
+    trust(RawPtr) {
+        if (*p).source != src { let _ = close_raw_fd(fd); return; }
+        (*p).write.send_bytes(fd, (*p).text.as_slice());
+    }
+}
+fn cancelled(p: *mut SeatClipboard, src: usize) can(Alloc, Ffi) {
+    trust(RawPtr) { if (*p).source == src { (*p).release_source(); } }
+}
+// A drag offer shares the data device but never replaces the selection.
+fn enter(p: *mut SeatClipboard, _dev: usize, _s: u32, _surf: usize, _x: i32, _y: i32, offer: usize) can(Ffi) {
+    trust(RawPtr) {
+        if offer != 0usize && offer == (*p).incoming {
+            destroy(offer, 2u32);
+            (*p).incoming = 0usize;
+        }
+    }
+}
+fn motion(_p: *mut SeatClipboard, _dev: usize, _time: u32, _x: i32, _y: i32) {}
+fn action(_p: *mut SeatClipboard, _proxy: usize, _value: u32) {}
+fn source_target(_p: *mut SeatClipboard, _src: usize, _name: *u8) {}
+fn noop(_p: *mut SeatClipboard, _proxy: usize) {}
+
+fn primary_offer(p:*mut SeatClipboard,_device:usize,offer:usize) can(RawPtr,Ffi) {
+    destroy((*p).primary_offer,1u32);(*p).primary_offer=offer;(*p).primary_text=None;
+    let _=wl_proxy_add_listener(offer,raw_ptr((*p).primary_mimes) as usize,p as usize);
+}
+fn primary_mime(p:*mut SeatClipboard,offer:usize,name:*u8) can(RawPtr,Ffi) {
+    if offer==(*p).primary_offer {
+        var formats=Formats{text:(*p).primary_text,..default};
+        if let Some(m)=Mime.parse(name) {formats.add(m);}
+        (*p).primary_text=formats.text;
+    }
+}
+fn primary_selection(p:*mut SeatClipboard,_device:usize,offer:usize) can(RawPtr,Ffi) {
+    if offer==0usize {
+        destroy((*p).primary_offer,1u32);(*p).primary_offer=0usize;(*p).primary_text=None;
+    }
+}

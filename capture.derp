@@ -1,0 +1,142 @@
+import std.alloc.str.{StrBuf};
+import std.alloc.vec.{Vec};
+import std.core.text.{slice_eq,slice_trim};
+import std.core.storage.{replace};
+import std.linux.fs.{read_regular,remove_file,create_temp_file};
+import std.linux.proc.{getenv_slice,Command};
+import std.linux.time.{sleep,deadline_after_ms};
+import std.core.time.{Duration};
+import image.{png_decode,png_encode_view,ImageView};
+import rune.scene.{PlatformEvent,MouseButton};
+import host.{Connection};
+import t3.{Failure,parse};
+import std.codec.json_dom.{JsonDoc};
+
+fn command(argv:Slice[Slice[u8]])->Result[StrBuf,Failure] can(Alloc,Ffi,Block) {
+    var cmd=try Command.new(argv[0]) else |e| return Err(Failure.Local);
+    defer (move cmd).dispose();
+    for arg in argv[1usize..] {try cmd.arg(arg) else |e| return Err(Failure.Local);}
+    let end=try deadline_after_ms(5000u64) else |e| return Err(Failure.Local);
+    let result=try cmd.output_until(8388608usize,Some(end)) else |e| return Err(Failure.Local);
+    defer (move result).dispose();
+    ensure(result.exit_code==0i32,Failure.Local);
+    let buf=try StrBuf.from_slice(slice_trim(result.stdout.as_slice())) else |e| return Err(Failure.Local);
+    return Ok(move buf);
+}
+
+pub fn desktop(query:Slice[u8])->Result[JsonDoc,Failure] can(Alloc,Ffi,Block) {
+    let reply=try command(["derpctl","-j",query]);defer (move reply).dispose();
+    return parse(reply.as_slice());
+}
+pub fn temporary()->Result[StrBuf,Failure] can(Alloc,Ffi,Block) {
+    var dir=StrBuf.new();defer (move dir).dispose();
+    let ok=try getenv_slice("XDG_RUNTIME_DIR",inout dir) else |e| return Err(Failure.File);
+    ensure(ok,Failure.File);
+    var file=StrBuf.new();errdefer (move file).dispose();
+    let f=try create_temp_file(dir.as_slice(),"derp-agent-",inout file) else |e| return Err(Failure.File);
+    let _=(move f).close();
+    return Ok(move file);
+}
+pub struct Rect {x:i32,y:i32,w:i32,h:i32}
+fn rect(ax:i32,ay:i32,bx:i32,by:i32)->Rect {
+    return Rect{x:min(ax,bx),y:min(ay,by),w:max(ax,bx)-min(ax,bx),h:max(ay,by)-min(ay,by)};
+}
+fn pixel(x:i32,extent:i32,total:i32)->i32 {
+    return ((max(0i32,min(x,extent)) as i64*total as i64+extent as i64/2i64)/extent as i64) as i32;
+}
+fn select(inout c:Connection,monitor:Slice[u8],w:i32,h:i32)->Result[Option[Rect],Failure] can(Alloc,Ffi,Block,RawPtr) {
+    ensure(c.open(monitor,w,h),Failure.Local);
+    defer c.hide();
+    var ax=0i32;var ay=0i32;var x=0i32;var y=0i32;
+    var drag=false;var dirty=true;
+    let pw=(w as f32*c.scale+0.5f32) as i32;let ph=(h as f32*c.scale+0.5f32) as i32;
+    ensure(pw>0i32 && ph>0i32 && pw as i64*ph as i64<=16777216i64,Failure.File);
+    var frame=try Vec::[u32].filled(pw as usize*ph as usize,0u32) else |e| return Err(Failure.File);
+    defer (move frame).dispose();
+    loop {
+        if dirty {
+            let r=rect(pixel(ax,w,pw),pixel(ay,h,ph),pixel(x,w,pw),pixel(y,h,ph));
+            let dst=frame.as_mut_slice();
+            for j in 0i32..ph {
+                for i in 0i32..pw {
+                    let inside=drag && j>=r.y && j<r.y+r.h && i>=r.x && i<r.x+r.w;
+                    let edge=inside && (i<r.x+2i32 || j<r.y+2i32 || i>=r.x+r.w-2i32 || j>=r.y+r.h-2i32);
+                    dst[(j*pw+i) as usize]=if edge {0xff68b9ffu32} else if inside {0u32} else {0x60000000u32};
+                }
+            }
+            dirty= !c.draw(frame.as_slice(),pw,ph,w,h,0i32);
+        }
+        c.batch.clear();
+        ensure(c.poll(if dirty {16i32} else {-1i32},-1i32),Failure.Local);
+        if replace(inout c.toggle,false) || c.surface==0usize {return Ok(None);}
+        for e in c.batch.events.as_slice() {
+            match e {
+                PlatformEvent.KeyDown(k)=>{if k.keysym==65307u32 {return Ok(None);}},
+                PlatformEvent.PointerMove(p)=>{if drag {x=p.x as i32;y=p.y as i32;dirty=true;}},
+                PlatformEvent.PointerButton(p,button,down,_)=>{
+                    if button!=MouseButton.Left {continue;}
+                    x=p.x as i32;y=p.y as i32;
+                    if down {drag=true;ax=x;ay=y;dirty=true;}
+                    else if drag {
+                        let r=rect(ax,ay,x,y);
+                        if r.w>1i32 && r.h>1i32 {return Ok(Some(r));}
+                        drag=false;dirty=true;
+                    }
+                },
+                _=>{},
+            }
+        }
+    }
+}
+pub fn window(id:Slice[u8])->Result[StrBuf,Failure] can(Alloc,Ffi,Block) {
+    ensure(!id.is_empty(),Failure.File);
+    let path=try temporary();defer (move path).dispose();
+    defer {let _=remove_file(path.as_slice());}
+    try remove_file(path.as_slice()) else |e| return Err(Failure.File);
+    let reply=try command(["derpctl","agent",id,"screenshot",path.as_slice()]);(move reply).dispose();
+    let data=try read_regular(path.as_slice(),52428800usize) else |e| return Err(Failure.File);
+    return Ok(move data);
+}
+pub fn area(inout c:Connection,monitor:Slice[u8])->Result[StrBuf,Failure] can(Alloc,Ffi,Block,RawPtr) {
+    let heads=try desktop("monitors");defer (move heads).dispose();
+    let root=heads.root();
+    var output=heads.array_get(root,0usize) ?? return Err(Failure.File);
+    for n in 0usize..heads.array_len(root) {
+        let o=heads.array_get(root,n) ?? break;
+        if slice_eq(heads.obj_get_str_slice(o,"name"),monitor) {output=o;break;}
+    }
+    let name=heads.obj_get_str_slice(output,"name");
+    let w=heads.obj_get_i32(output,"width") ?? return Err(Failure.File);
+    let h=heads.obj_get_i32(output,"height") ?? return Err(Failure.File);
+    ensure(w>0i32 && h>0i32,Failure.File);
+    let choice=try select(inout c,name,w,h);
+    let r=choice ?? return Ok(StrBuf.new());
+    ensure(c.sync(),Failure.Local);
+    let _=sleep(Duration.from_ns(50000000u64));
+    let path=try temporary();defer (move path).dispose();
+    defer {let _=remove_file(path.as_slice());}
+    try remove_file(path.as_slice()) else |e| return Err(Failure.File);
+    let reply=try command(["derpctl","screenshot",name,path.as_slice()]);(move reply).dispose();
+    let raw=try read_regular(path.as_slice(),100663296usize) else |e| return Err(Failure.File);
+    defer (move raw).dispose();
+    let img=try png_decode(raw.as_slice()) else |e| return Err(Failure.File);
+    defer (move img).dispose();
+    let x=pixel(r.x,w,img.width() as i32);let y=pixel(r.y,h,img.height() as i32);
+    let right=pixel(r.x+r.w,w,img.width() as i32);let bottom=pixel(r.y+r.h,h,img.height() as i32);
+    ensure(right>x && bottom>y,Failure.File);
+    let stride=img.width() as usize*4usize;
+    let png=try png_encode_view(ImageView{width:(right-x) as u32,height:(bottom-y) as u32,stride:stride,
+        pixels:img.pixels()[y as usize*stride+x as usize*4usize..]}) else |e| return Err(Failure.File);
+    defer (move png).dispose();
+    let value=try StrBuf.from_slice(png.as_slice()) else |e| return Err(Failure.File);
+    return Ok(move value);
+}
+
+@test
+fn selection_geometry() can(Panic) {
+    let r=rect(515i32,440i32,155i32,200i32);
+    assert(r.x==155i32 && r.y==200i32 && r.w==360i32 && r.h==240i32);
+    assert(pixel(r.x+r.w,1200i32,1920i32)-pixel(r.x,1200i32,1920i32)==576i32);
+    assert(pixel(r.y+r.h,675i32,1080i32)-pixel(r.y,675i32,1080i32)==384i32);
+    assert(pixel(-1i32,1200i32,1920i32)==0i32 && pixel(1201i32,1200i32,1920i32)==1920i32);
+}

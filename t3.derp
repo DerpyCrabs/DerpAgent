@@ -1,0 +1,232 @@
+import std.alloc.str.{StrBuf};
+import std.codec.json_dom.{JsonDoc,JsonWriter};
+import std.core.text.{slice_trim,slice_starts_with,slice_find,slice_find_byte,slice_eq,parse_u64};
+import std.linux.proc.{getenv_slice};
+import std.linux.fs.{read_regular,create_dir_all,atomic_write_bytes_mode,remove_file};
+import std.linux.time.{deadline_after_ms};
+import std.linux.reactor.{Cancellation};
+import std.linux.secret.{SecretBuf,zeroize_strbuf};
+import http_client.{HttpPool,Request,Header,HttpFailure,WebSocket,WebSocketMessage,UpgradeError};
+
+pub enum Failure { Local, Offline, Request, Response, Rejected, File, Voice, Pair }
+pub fn parse(data:Slice[u8])->Result[JsonDoc,Failure] can(Alloc) {
+    let doc=try JsonDoc.parse(data) else |e| return Err(Failure.Response);
+    return Ok(move doc);
+}
+pub fn finish(own w:JsonWriter)->Result[StrBuf,Failure] can(Alloc) {
+    let s=try (move w).finish() else |e| return Err(Failure.Request);
+    return Ok(move s);
+}
+pub fn result(doc:JsonDoc)->u32 {
+    return doc.obj_get(doc.obj_get(doc.root(),"exit") ?? u32.MAX,"value") ?? u32.MAX;
+}
+
+fn location(key:Slice[u8],fallback:Slice[u8],suffix:Slice[u8])->Result[StrBuf,Failure] can(Alloc,Ffi) {
+    var path=StrBuf.new();errdefer (move path).dispose();
+    if !(try getenv_slice(key,inout path) else |e| return Err(Failure.Local)) || path.is_empty() {
+        let found=try getenv_slice("HOME",inout path) else |e| return Err(Failure.Local);
+        ensure(found,Failure.Local);
+        path.append(fallback);
+    }
+    path.append(suffix);
+    ensure(!path.failed() && slice_starts_with(path.as_slice(),"/"),Failure.Local);
+    return Ok(move path);
+}
+fn local_origin(url:Slice[u8])->bool {
+    let prefix="http://127.0.0.1:";
+    if !slice_starts_with(url,prefix) {return false;}
+    let digits=url[prefix.len()..];
+    if digits.is_empty() || digits.len()>5usize {return false;}
+    for b in digits {if b<'0' || b>'9' {return false;}}
+    let port=parse_u64(digits) ?? return false;
+    return port>0u64 && port<=65535u64;
+}
+fn endpoint(path:Slice[u8],ws:bool)->Result[StrBuf,Failure] can(Alloc,Ffi,Block) {
+    let file=try location("T3CODE_HOME","/.t3","/userdata/server-runtime.json");
+    defer (move file).dispose();
+    let data=try read_regular(file.as_slice(),65536usize) else |e| return Err(Failure.Offline);
+    defer (move data).dispose();
+    let doc=try parse(data.as_slice());defer (move doc).dispose();
+    let url=doc.obj_get_str_slice(doc.root(),"origin");
+    ensure(local_origin(url),Failure.Offline);
+    var out=StrBuf.new();errdefer (move out).dispose();
+    if ws {out.append("ws");out.append(url[4usize..]);} else {out.append(url);}
+    try out.push_slice(path) else |e| return Err(Failure.Request);
+    return Ok(move out);
+}
+// T3 accepts twelve base32 characters, optionally grouped with spaces or hyphens.
+// The host supplied in a pasted link is never used for network requests.
+fn pairing_code(input:Slice[u8],inout out:StrBuf)->bool can(Alloc) {
+    var code=slice_trim(input);
+    let marker="#token=";
+    if let Some(i)=slice_find(code,marker) {code=code[i+marker.len()..];}
+    for b in code {
+        if b=='-' || b==' ' {continue;}
+        let upper=if b>='a' && b<='z' {b-32u8} else {b};
+        if slice_find_byte("23456789ABCDEFGHJKLMNPQRSTUVWXYZ",upper)==None || out.len()>=12usize {return false;}
+        out.write_byte(upper);
+    }
+    return out.len()==12usize;
+}
+const LIMIT:usize=33554432usize;
+pub linear struct Client {pool:HttpPool, path:StrBuf, token:SecretBuf}
+impl Client {
+    pub fn new()->Result[Client,Failure] can(Alloc,Ffi,Block) {
+        let pool=try HttpPool.new() else |e| return Err(Failure.Local);
+        errdefer (move pool).dispose();
+        var path=try location("XDG_STATE_HOME","/.local/state","/derp-agent");
+        errdefer (move path).dispose();
+        try create_dir_all(path.as_slice(),448u32) else |e| return Err(Failure.Local);
+        try path.push_slice("/session") else |e| return Err(Failure.Local);
+        let token=match read_regular(path.as_slice(),8192usize) {
+            Ok(raw)=>SecretBuf.take(move raw),Err(_)=>SecretBuf.empty(),
+        };
+        return Ok(Client{pool:move pool,path:move path,token:move token});
+    }
+    pub fn dispose(own self) can(Alloc,Ffi,Block) {
+        let Client{pool,path,token}=move self;
+        (move pool).dispose();(move path).dispose();(move token).dispose();
+    }
+    pub fn paired(self)->bool {return !self.token.expose().is_empty();}
+    fn expired(inout self)->Failure can(Alloc,Ffi,Block) {
+        self.token.reset();let _=remove_file(self.path.as_slice());
+        return Failure.Pair;
+    }
+    pub fn pair(inout self,input:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        var code=StrBuf.new();defer (move code).dispose();defer zeroize_strbuf(inout code);
+        ensure(pairing_code(input,inout code),Failure.Pair);
+        let url=try endpoint("/oauth/token",false);defer (move url).dispose();
+        var body=StrBuf.new();defer (move body).dispose();defer zeroize_strbuf(inout body);
+        body.append("grant_type=urn:ietf:params:oauth:grant-type:token-exchange&subject_token_type=urn:t3:params:oauth:token-type:environment-bootstrap&requested_token_type=urn:ietf:params:oauth:token-type:access_token");
+        body.append("&scope=orchestration:read+orchestration:operate&client_label=DerpAgent&client_device_type=desktop&client_os=Linux&subject_token=");
+        try body.push_slice(code.as_slice()) else |e| return Err(Failure.Local);
+        var failure=HttpFailure.new();
+        let reply=try self.pool.collect(Request{method:"POST",url:url.as_slice(),body:body.as_slice(),
+            media:"application/x-www-form-urlencoded",timeout_ms:5000u64,..default},
+            Cancellation.none(),inout failure,5000u64,32768usize) else |e| return Err(Failure.Offline);
+        defer (move reply).dispose();
+        ensure(reply.status==200u16,Failure.Rejected);
+        let doc=try parse(reply.body.as_slice());defer (move doc).dispose();
+        let raw=doc.obj_get_str_slice(doc.root(),"access_token");
+        ensure(!raw.is_empty() && raw.len()<=8192usize && slice_eq(doc.obj_get_str_slice(doc.root(),"token_type"),"Bearer"),Failure.Response);
+        try atomic_write_bytes_mode(self.path.as_slice(),raw,384u32) else |e| return Err(Failure.Local);
+        try self.token.set(raw) else |e| return Err(Failure.Local);
+        return Ok(());
+    }
+    pub fn shell(inout self)->Result[JsonDoc,Failure] can(Alloc,Ffi,Block) {
+        let url=try endpoint("/api/orchestration/shell?omitIdleSubagents=1",false);defer (move url).dispose();
+        let headers=[Header{name:"x-t3-orchestration-protocol",value:"2"}];
+        var failure=HttpFailure.new();
+        let reply=try self.pool.collect(Request{method:"GET",url:url.as_slice(),bearer:Some(self.token.expose()),
+            extra_headers:Some(headers[..]),timeout_ms:5000u64,..default},
+            Cancellation.none(),inout failure,5000u64,LIMIT) else |e| return Err(Failure.Offline);
+        defer (move reply).dispose();
+        if reply.status==401u16 {return Err(self.expired());}
+        ensure(reply.status==200u16,Failure.Rejected);
+        return parse(reply.body.as_slice());
+    }
+    fn socket(inout self,tag:Slice[u8],args:Slice[u8])->Result[WebSocket,Failure] can(Alloc,Ffi,Block) {
+        ensure(self.paired(),Failure.Pair);
+        let url=try endpoint("/ws?orchestrationProtocol=2",true);defer (move url).dispose();
+        var ws=try self.pool.open_websocket(Request{method:"GET",url:url.as_slice(),
+            bearer:Some(self.token.expose()),timeout_ms:5000u64,..default},LIMIT,Cancellation.none()) else |e| {
+                if let UpgradeError.Rejected(status)=e {if status==401u16 {return Err(self.expired());}}
+                return Err(Failure.Offline);
+            };
+        errdefer (move ws).dispose();
+        try Client.request(inout ws,"1",tag,args);
+        return Ok(move ws);
+    }
+    fn request(inout ws:WebSocket,id:Slice[u8],tag:Slice[u8],args:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        var w=JsonWriter.new();w.begin_object();w.field_str("_tag","Request");w.field_str("id",id);
+        w.field_str("tag",tag);w.field_raw("payload",args);w.field_raw("headers","[]");w.end_object();
+        let msg=try finish(move w);defer (move msg).dispose();
+        return send_frame(inout ws,msg.as_slice());
+    }
+    pub fn call(inout self,tag:Slice[u8],args:Slice[u8])->Result[JsonDoc,Failure] can(Alloc,Ffi,Block) {
+        var ws=try self.socket(tag,args);defer (move ws).dispose();
+        let deadline=try deadline_after_ms(15000u64) else |e| return Err(Failure.Local);
+        let kind=try ws.receive(true,Cancellation.none(),Some(deadline)) else |e| return Err(Failure.Offline);
+        ensure(kind==WebSocketMessage.Text,Failure.Response);
+        let doc=try parse(ws.payload());errdefer (move doc).dispose();
+        let root=doc.root();
+        ensure(slice_eq(doc.obj_get_str_slice(root,"requestId"),"1") && slice_eq(doc.obj_get_str_slice(root,"_tag"),"Exit"),Failure.Response);
+        let exit=doc.obj_get(root,"exit") ?? return Err(Failure.Response);
+        ensure(slice_eq(doc.obj_get_str_slice(exit,"_tag"),"Success"),Failure.Rejected);
+        return Ok(move doc);
+    }
+    pub fn subscribe(inout self,id:Slice[u8])->Result[WebSocket,Failure] can(Alloc,Ffi,Block) {
+        var w=JsonWriter.new();w.begin_object();w.field_str("threadId",id);
+        w.field_bool("acceptBoundedSnapshot",true);w.field_bool("acceptDeferredWork",true);w.end_object();
+        let args=try finish(move w);defer (move args).dispose();
+        var ws=try self.socket("orchestration.subscribeThread",args.as_slice());
+        errdefer (move ws).dispose();
+        // Keep the thread live while the server tells us whether predictions are enabled.
+        try Client.request(inout ws,"2","server.getSettings","{}");
+        return Ok(move ws);
+    }
+    pub fn subscribe_prompt(inout ws:WebSocket,id:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        var w=JsonWriter.new();w.begin_object();w.field_str("threadId",id);w.end_object();
+        let args=try finish(move w);defer (move args).dispose();
+        return Client.request(inout ws,"3","orchestration.subscribePromptSuggestion",args.as_slice());
+    }
+    pub fn upload(self,path:Slice[u8],media:Slice[u8],bytes:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+        ensure(slice_starts_with(path,"/api/attachments/upload/"),Failure.File);
+        let url=try endpoint(path,false);defer (move url).dispose();
+        var failure=HttpFailure.new();
+        let reply=try self.pool.collect(Request{method:"POST",url:url.as_slice(),body:bytes,media:media,timeout_ms:20000u64,..default},
+            Cancellation.none(),inout failure,20000u64,1048576usize) else |e| return Err(Failure.File);
+        defer (move reply).dispose();
+        ensure(reply.status>=200u16 && reply.status<300u16,Failure.File);
+        return Ok(());
+    }
+    pub fn voice(inout self,audio:Slice[u8])->Result[StrBuf,Failure] can(Alloc,Ffi,Block) {
+        let check=audio.is_empty();
+        let url=try endpoint(if check {"/api/voice/status"} else {"/api/voice/transcribe"},false);
+        defer (move url).dispose();
+        var body=StrBuf.new();defer (move body).dispose();
+        defer zeroize_strbuf(inout body);
+        if !check {
+            let options="{\"speechLanguage\":\"auto\",\"speechTranslateToEnglish\":false,\"speechCustomWords\":[],\"speechRemoveFillerWords\":true,\"speechSilenceFiltering\":true}";
+            body.write_byte(options.len() as u8);body.write_byte(0u8);body.write_byte(0u8);body.write_byte(128u8);
+            body.append(options);body.append(audio);
+            ensure(!body.failed(),Failure.Voice);
+        }
+        var failure=HttpFailure.new();
+        let reply=try self.pool.collect(Request{method:if check {"GET"} else {"POST"},url:url.as_slice(),body:body.as_slice(),
+            media:if check {""} else {"application/octet-stream"},bearer:Some(self.token.expose()),timeout_ms:60000u64,..default},
+            Cancellation.none(),inout failure,60000u64,1048576usize) else |e| return Err(Failure.Offline);
+        defer (move reply).dispose();
+        if reply.status==401u16 {return Err(self.expired());}
+        ensure(reply.status==200u16,Failure.Voice);
+        let doc=try parse(reply.body.as_slice());defer (move doc).dispose();
+        let text=try StrBuf.from_slice(doc.obj_get_str_slice(doc.root(),if check {"state"} else {"text"})) else |e| return Err(Failure.Voice);
+        return Ok(move text);
+    }
+}
+
+pub fn send_frame(inout ws:WebSocket,data:Slice[u8])->Result[(),Failure] can(Alloc,Ffi,Block) {
+    let end=try deadline_after_ms(3000u64) else |e| return Err(Failure.Local);
+    try ws.send(data,false,Cancellation.none(),Some(end)) else |e| return Err(Failure.Offline);
+    return Ok(());
+}
+
+@test
+fn local_api_origin() can(Panic) {
+    assert(local_origin("http://127.0.0.1:3773"));
+    for url in ["http://127.0.0.1:3773@remote","http://127.0.0.1:80/path","http://localhost:80",
+        "http://127.0.0.1:0","http://127.0.0.1:65536","http://127.0.0.1:"] {
+        assert(!local_origin(url));
+    }
+}
+
+@test
+fn paste_pairing_code() can(Alloc,Panic) {
+    var out=StrBuf.new();defer (move out).dispose();
+    for input in ["ABCD-EFGH-2345","abcd efgh 2345","https://example.test/pair#token=ABCDEFGH2345"] {
+        out.clear();assert(pairing_code(input,inout out) && out.eq_slice("ABCDEFGH2345"));
+    }
+    for input in ["","ABCDEFGH1234","ABCDEFGH2345&scope=extra","draft text"] {
+        out.clear();assert(!pairing_code(input,inout out));
+    }
+}

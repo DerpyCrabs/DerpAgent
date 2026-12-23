@@ -1,0 +1,17 @@
+[package]
+name = "derp_agent"
+version = "0.1.0"
+entry = "main.derp"
+
+[dependencies]
+pipewire = { path = "sdk/libs/pipewire" }
+dbus = { path = "sdk/libs/dbus" }
+rune = { path = "sdk/libs/rune" }
+image = { path = "sdk/libs/image" }
+input = { path = "sdk/libs/input" }
+wayland_protocols = { path = "sdk/libs/wayland_protocols" }
+http_client = { path = "sdk/libs/http_client" }
+
+[build]
+modular = true
+ldflags = ["-Wl,--as-needed", "-Wl,-rpath,$ORIGIN"]

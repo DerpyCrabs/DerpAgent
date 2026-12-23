@@ -1,0 +1,561 @@
+import rune.layer_surface.{LayerSurface,LayerStyle,LayerKeyboard,LayerGeometry,LayerEvent,LayerCursor};
+import std.alloc.vec.{LinearVec};
+import std.core.storage.{replace};
+import std.linux.ffi.{cstr_eq,cstr_copy_into};
+import std.linux.fd.{BorrowedFd,close_raw_fd,PollFd,POLLIN,POLLOUT,poll_fds};
+import std.linux.fs.{map_file,PROT_READ,MAP_PRIVATE};
+import std.core.text.{slice_eq,CStr};
+import input.{XkbContext,XkbKeymap,XkbState};
+import clipboard.{SeatClipboard};
+import rune.scene.{PlatformEvent, Point, MouseButton, KeyEvent, KeyMod};
+import std.alloc.str.{StrBuf};
+import std.linux.time.{monotonic};
+import rune.platform_wayland.{Batch};
+import wayland_protocols.wl_protocols_gen.{zwp_primary_selection_device_manager_v1_interface,vicinae_hotkey_manager_v1_interface,vicinae_hotkey_v1_interface,
+    wp_fractional_scale_manager_v1_interface,wp_fractional_scale_v1_interface};
+import rune.damage.{Region};
+import rune.platform_wayland.{WheelFrame};
+import rune.wl_protocol.{wl_display_connect,wl_display_disconnect,wl_display_roundtrip,wl_display_flush,
+    wl_display_get_fd,wl_display_dispatch_pending,wl_display_prepare_read,wl_display_read_events,wl_display_cancel_read,
+    wl_proxy_add_listener,wl_proxy_destroy,wl_proxy_get_version,create,release_proxy,core,destroy,obj,str_arg,uint,int_arg,send};
+import wayland_protocols.wl_protocols_gen.{zwlr_layer_shell_v1_interface,wp_cursor_shape_manager_v1_interface,
+    wp_viewporter_interface};
+import std.linux.posix.{errno_value,EAGAIN,EINTR};
+
+linear struct PanelKeyboard { map: XkbKeymap, state: XkbState }
+impl PanelKeyboard {
+    pub fn dispose(own self) can(Ffi) {
+        let PanelKeyboard { map, state } = move self;
+        (move state).dispose();
+        (move map).dispose();
+    }
+}
+fn with_ptr[linear T, linear R, cap E](p:*mut T,f:inout scoped fn(inout T)->R can(E))->R can(E) {
+    return trust(RawPtr){f(inout *p)};
+}
+struct Output {
+    proxy:usize=0usize, global_id:u32=0u32, announced:bool=false, name:[u8;64]=[0u8;64], len:usize=0usize,
+}
+
+const MAX_OUTPUTS:usize=16usize;
+pub fn now_ns()->u64 can(Ffi) {
+    return match monotonic() { Ok(t)=>t.as_ns(),Err(_)=>0u64 };
+}
+fn preferred(p:*mut Connection,proxy:usize,value:u32) {
+    with_ptr::[Connection,()](p,|inout c| {
+        if c.fraction==proxy && value>0u32 {c.scale=value as f32/120.0f32;}
+    });
+}
+fn bound(_p:*mut Connection,_proxy:usize) {}
+fn denied(p:*mut Connection,_proxy:usize,_reason:u32,_msg:*u8) {
+    with_ptr::[Connection,()](p,|inout c| {c.disconnected=true;});
+}
+// An exclusive layer receives Space key-up itself if mapped on press.
+// Let the compositor finish the global chord before taking keyboard focus.
+fn pressed(_p:*mut Connection,_proxy:usize,_serial:u32,_time:u32) {}
+fn released(p:*mut Connection,_proxy:usize,_serial:u32,_time:u32) {
+    with_ptr::[Connection,()](p,|inout c| {c.toggle=true;});
+}
+
+@test
+fn open_after_hotkey_release() can(Alloc,Ffi,Panic) {
+    trust(RawPtr) {
+        var c=Connection.new();defer (move c).dispose();
+        for i in 1u32..4u32 {
+            pressed(raw_mut(inout c),1usize,i,0u32);
+            assert(!c.toggle);
+            released(raw_mut(inout c),1usize,i,0u32);
+            assert(replace(inout c.toggle,false));
+        }
+    }
+}
+fn mods(v:u32)->KeyMod {
+    return KeyMod{ctrl:(v&1u32)!=0u32,alt:(v&2u32)!=0u32,shift:(v&4u32)!=0u32,logo:(v&8u32)!=0u32};
+}
+fn geometry_for(w:i32,h:i32)->LayerGeometry {
+    return LayerGeometry{width:w,height:h,exclusive_zone:-1i32,..default};
+}
+// Keep the connection in place from start through stop. Wayland retains listener addresses.
+pub linear struct Connection {
+    display:usize,registry:usize,compositor:usize,shm:usize,shell:usize,viewporter:usize,
+    hotkeys:usize,hotkey:usize,fractions:usize,fraction:usize,hotkey_events:[usize;5],scale_events:[usize;1],
+    pub toggle:bool,pub scale:f32,pub batch:Batch,pub surface:usize,windows:LinearVec[LayerSurface],
+    seat:usize,seat_id:u32,pointer:usize,keyboard_proxy:usize,cursor:LayerCursor,
+    keyboard:LinearVec[PanelKeyboard],pub clipboard:SeatClipboard,
+    ptr_surface:usize,ptr_x:i32,ptr_y:i32,wheel:WheelFrame,
+    kbd_surface:usize,kbd_mods:u32,repeat_code:u32,delay:u64,period:u64,due:u64,
+    required:[u32;4],disconnected:bool,blocked:bool,
+    outputs:[Output;MAX_OUTPUTS],
+    registry_events:[usize;2],output_events:[usize;6],
+    seat_events:[usize;2],pointer_events:[usize;11],keyboard_events:[usize;6],
+}
+
+impl Connection {
+    pub fn new()->Connection can(RawPtr) {
+        return Connection{
+            display:0usize,registry:0usize,compositor:0usize,shm:0usize,shell:0usize,viewporter:0usize,
+            hotkeys:0usize,hotkey:0usize,fractions:0usize,fraction:0usize,
+            hotkey_events:[bound as usize,denied as usize,denied as usize,pressed as usize,released as usize],scale_events:[preferred as usize],
+            toggle:false,scale:1.0f32,batch:Batch.new(),surface:0usize,windows:LinearVec::[LayerSurface].new(),
+            seat:0usize,seat_id:0u32,pointer:0usize,keyboard_proxy:0usize,cursor:LayerCursor.new(),
+            keyboard:LinearVec::[PanelKeyboard].new(),clipboard:SeatClipboard.new(),
+            ptr_surface:0usize,ptr_x:0i32,ptr_y:0i32,wheel:WheelFrame.empty(),
+            kbd_surface:0usize,kbd_mods:0u32,repeat_code:0u32,delay:0u64,period:0u64,due:0u64,
+            required:[0u32;4],disconnected:false,blocked:false,
+            outputs:[Output{..default};MAX_OUTPUTS],
+            registry_events:[0usize;2],output_events:[0usize;6],
+            seat_events:[0usize;2],pointer_events:[0usize;11],keyboard_events:[0usize;6],
+        };
+    }
+    pub fn dispose(own self) can(RawPtr, Alloc,Ffi) {
+        let Connection{display:_,registry:_,compositor:_,shm:_,shell:_,viewporter:_,seat:_,seat_id:_,pointer:_,keyboard_proxy:_,cursor,
+            hotkeys:_,hotkey:_,fractions:_,fraction:_,hotkey_events:_,scale_events:_,surface:_,scale:_,toggle:_,batch,windows,
+            keyboard,clipboard,ptr_surface:_,ptr_x:_,ptr_y:_,wheel:_,kbd_surface:_,kbd_mods:_,repeat_code:_,delay:_,period:_,due:_,
+            required:_,disconnected:_,blocked:_,outputs:_,
+            registry_events:_,output_events:_,seat_events:_,pointer_events:_,keyboard_events:_}=move self;
+        (move cursor).dispose();
+        (move keyboard).dispose();
+        (move clipboard).dispose();
+        (move batch).dispose();
+        (move windows).dispose();
+    }
+    fn route_pointer(inout self,surf:usize,action:Slice[u8],button:Slice[u8],x:i32,y:i32) can(Alloc) {
+        if surf!=self.surface || surf==0usize {return;}
+        let pt=Point{x:x as f32,y:y as f32};
+        if slice_eq(action,"leave") {self.batch.emit(PlatformEvent.PointerLeave);}
+        else if slice_eq(action,"move") {self.batch.emit(PlatformEvent.PointerMove(pt));}
+        else if slice_eq(button,"left") {self.batch.emit(PlatformEvent.PointerButton(pt,MouseButton.Left,slice_eq(action,"down"),mods(self.kbd_mods)));}
+    }
+    fn flush_wheel(inout self) can(Alloc) {
+        let keys=mods(self.kbd_mods);
+        let delta=self.wheel.take(keys.shift) ?? return;
+        if self.ptr_surface!=0usize && self.ptr_surface==self.surface {
+            self.batch.emit(PlatformEvent.PointerWheel(Point{x:self.ptr_x as f32,y:self.ptr_y as f32},delta,keys));
+        }
+    }
+}
+fn geometry(o:*mut Output,proxy:usize,x:i32,y:i32,w:i32,h:i32,pixel:i32,make:*u8,model:*u8,transform:i32) {}
+fn mode(o:*mut Output,proxy:usize,flags:u32,width:i32,height:i32,refresh:i32) {}
+fn done(o:*mut Output,proxy:usize) {}
+fn scale(o:*mut Output,proxy:usize,factor:i32) {}
+fn description(o:*mut Output,proxy:usize,text:*u8) {}
+fn output_name(o:*mut Output,proxy:usize,name:*u8) can(RawPtr, Ffi) {
+    with_ptr::[Output,()](o,|inout out| {
+        if proxy==out.proxy {
+            out.len=cstr_copy_into(name,(inout out.name).as_mut_slice());
+            out.announced=out.len>0usize;
+        }
+    });
+}
+fn bind(registry:usize,id:u32,name:*u8,version:u32,interface:usize)->usize can(RawPtr, Ffi) {
+    return create(registry,0u32,interface,version,[uint(id),str_arg(name),uint(version),obj(0usize)]);
+}
+impl Connection {
+    fn drop_pointer(inout self) can(RawPtr,Ffi,Alloc) {
+        self.wheel=WheelFrame.empty();
+        let surface=replace(inout self.ptr_surface,0usize);
+        if surface!=0usize {self.route_pointer(surface,"leave","",self.ptr_x,self.ptr_y);}
+        self.cursor.detach();
+        release_proxy(replace(inout self.pointer,0usize),1u32,3u32);
+    }
+    fn drop_keyboard(inout self) can(RawPtr,Ffi) {
+        self.kbd_surface=0usize;self.due=0u64;
+        self.kbd_mods=0u32;
+        self.clipboard.blur();
+        if let Some(old)=self.keyboard.pop() {(move old).dispose();}
+        release_proxy(replace(inout self.keyboard_proxy,0usize),0u32,3u32);
+    }
+    fn drop_seat(inout self) can(RawPtr,Ffi,Alloc) {
+        self.drop_pointer();
+        self.drop_keyboard();
+        self.clipboard.drop_seat();
+        release_proxy(replace(inout self.seat,0usize),3u32,5u32);
+        self.seat_id=0u32;
+    }
+}
+fn seat_capabilities(p:*mut Connection,proxy:usize,caps:u32) can(RawPtr, Ffi,Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if proxy!=conn.seat {return;}
+        if (caps & 1u32)==0u32 {conn.drop_pointer();}
+        if (caps & 2u32)==0u32 {conn.drop_keyboard();}
+        if (caps & 1u32)!=0u32 && conn.pointer==0usize {
+            let ptr=create(proxy,0u32,core(c_literal("wl_pointer_interface")),wl_proxy_get_version(proxy),[obj(0usize)]);
+            if ptr!=0usize {
+                conn.pointer=ptr;
+                if wl_proxy_add_listener(ptr,raw_ptr(conn.pointer_events) as usize,raw_mut(inout conn) as usize)!=0i32 {
+                    conn.drop_pointer();
+                } else {conn.cursor.attach(ptr);}
+            }
+        }
+        if (caps & 2u32)!=0u32 && conn.keyboard_proxy==0usize {
+            let kbd=create(proxy,1u32,core(c_literal("wl_keyboard_interface")),wl_proxy_get_version(proxy),[obj(0usize)]);
+            if kbd!=0usize {
+                conn.keyboard_proxy=kbd;
+                if wl_proxy_add_listener(kbd,raw_ptr(conn.keyboard_events) as usize,raw_mut(inout conn) as usize)!=0i32 {
+                    conn.drop_keyboard();
+                }
+            }
+        }
+    });
+}
+fn seat_name(_p:*mut Connection,_proxy:usize,_name:*u8) {}
+fn ptr_enter(p:*mut Connection,proxy:usize,serial:u32,surface:usize,x:i32,y:i32) can(Ffi,Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if proxy!=conn.pointer || surface==0usize {return;}
+        conn.cursor.enter(serial);
+        conn.ptr_surface=surface;
+        conn.ptr_x=x/256i32;
+        conn.ptr_y=y/256i32;
+        conn.route_pointer(surface,"move","",conn.ptr_x,conn.ptr_y);
+    });
+}
+fn ptr_leave(p:*mut Connection,_proxy:usize,_serial:u32,surface:usize) can(Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if conn.ptr_surface==surface {conn.flush_wheel();}
+        conn.route_pointer(surface,"leave","",conn.ptr_x,conn.ptr_y);
+        if conn.ptr_surface==surface {conn.ptr_surface=0usize;conn.cursor.leave();}
+    });
+}
+fn ptr_motion(p:*mut Connection,_proxy:usize,_time:u32,x:i32,y:i32) can(Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        conn.ptr_x=x/256i32;
+        conn.ptr_y=y/256i32;
+        let surf=conn.ptr_surface;
+        conn.route_pointer(surf,"move","",conn.ptr_x,conn.ptr_y);
+    });
+}
+fn ptr_button(p:*mut Connection,_proxy:usize,serial:u32,_time:u32,code:u32,state:u32) can(Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        let btn=if code==272u32 {"left"} else if code==273u32 {"right"} else if code==274u32 {"middle"} else {return;};
+        let act=if state!=0u32 {"down"} else {"up"};
+        let surf=conn.ptr_surface;
+        if state!=0u32 && surf!=0usize {conn.clipboard.serial=Some(serial);}
+        conn.route_pointer(surf,act,btn,conn.ptr_x,conn.ptr_y);
+    });
+}
+fn ptr_axis(p:*mut Connection,proxy:usize,_time:u32,axis:u32,value:i32) can(Alloc,Ffi,RawPtr) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if proxy!=conn.pointer || conn.ptr_surface==0usize {return;}
+        conn.wheel.distance(axis,value);
+        if wl_proxy_get_version(proxy)<5u32 {conn.flush_wheel();}
+    });
+}
+fn ptr_frame(p:*mut Connection,proxy:usize) can(Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {if proxy==conn.pointer {conn.flush_wheel();}});
+}
+fn ptr_axis_source(_p:*mut Connection,_proxy:usize,_src:u32) {}
+fn ptr_axis_stop(_p:*mut Connection,_proxy:usize,_time:u32,_axis:u32) {}
+fn ptr_axis_discrete(p:*mut Connection,proxy:usize,axis:u32,val:i32) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if proxy==conn.pointer && conn.ptr_surface!=0usize {conn.wheel.discrete(axis,val);}
+    });
+}
+fn ptr_axis_value120(p:*mut Connection,proxy:usize,axis:u32,val:i32) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if proxy==conn.pointer && conn.ptr_surface!=0usize {conn.wheel.value120(axis,val);}
+    });
+}
+fn ptr_axis_rel_dir(_p:*mut Connection,_proxy:usize,_axis:u32,_dir:u32) {}
+fn kbd_keymap(p:*mut Connection,_proxy:usize,fmt:u32,fd:i32,size:u32) can(Alloc,Ffi) {
+    defer {let _=close_raw_fd(fd);}
+    if fmt!=1u32 || size<2u32 {return;}
+    let keymap=BorrowedFd.from_raw(fd) ?? return;
+    let map=match map_file(keymap,size as usize,PROT_READ,MAP_PRIVATE,0i64) {Ok(m)=>move m,Err(_)=>return};
+    defer {let _=(move map).unmap();}
+    let ctx=match XkbContext.new() {Ok(v)=>move v,Err(_)=>return};
+    defer (move ctx).dispose();
+    let data=map.as_slice();
+    let km=match XkbKeymap.from_buffer(ctx,data) {Ok(v)=>move v,Err(_)=>return};
+    let st=match XkbState.new(km) {Ok(v)=>move v,Err(_)=>{(move km).dispose();return;}};
+    var pk: Option[PanelKeyboard] = Some(PanelKeyboard{map:move km,state:move st});
+    with_ptr::[Connection,()](p,|inout conn| {
+        if let Some(old)=conn.keyboard.pop() {(move old).dispose();}
+        if let Some(new_kb)=replace(inout pk,None) {
+            let _=conn.keyboard.push_or_dispose(move new_kb);
+        }
+    });
+    if let Some(rem)=move pk {(move rem).dispose();}
+}
+fn kbd_enter(p:*mut Connection,_proxy:usize,_serial:u32,surface:usize,_keys:usize) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        conn.kbd_surface=surface;
+    });
+}
+fn kbd_leave(p:*mut Connection,_proxy:usize,_serial:u32,surface:usize) can(Ffi,Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if conn.kbd_surface==surface {
+            conn.kbd_surface=0usize;conn.due=0u64;
+            trust(RawPtr){conn.clipboard.blur();}
+        }
+    });
+}
+
+fn kbd_key(p:*mut Connection,_proxy:usize,serial:u32,_time:u32,code:u32,state:u32) can(Ffi,Alloc) {
+    if code>u32.MAX-8u32 {return;}
+    with_ptr::[Connection,()](p,|inout conn| {
+        if conn.kbd_surface==0usize || conn.kbd_surface!=conn.surface {return;}
+        let flags=mods(conn.kbd_mods);
+        if state==1u32 {conn.clipboard.serial=Some(serial);conn.due=0u64;}
+        if state==0u32 && code==conn.repeat_code {conn.due=0u64;}
+        var repeats=false;
+        var text=StrBuf.new();defer (move text).dispose();
+        var sym=0u32;
+        let _=conn.keyboard.with::[()](0usize,|kb| {
+            repeats=kb.map.key_repeats(code+8u32);
+            sym=kb.state.key_get_one_sym(code+8u32);
+            if state!=0u32 && !flags.ctrl && !flags.logo && !flags.alt {let _=kb.state.key_get_utf8(code+8u32,inout text);}
+        });
+        if state==1u32 && repeats && conn.period!=0u64 && !flags.ctrl && !flags.logo && !flags.alt &&
+            sym!=65293u32 && sym!=65421u32 && sym!=65307u32 {
+            conn.repeat_code=code;conn.due=now_ns()+conn.delay;
+        }
+        if flags.ctrl || flags.logo {
+            let layout="................qwertyuiop....asdfghjkl.....zxcvbnm";
+            if (code>=16u32 && code<=25u32) || (code>=30u32 && code<=38u32) || (code>=44u32 && code<=50u32) {
+                sym=layout[code as usize] as u32;
+            }
+        }
+        let bytes=conn.batch.save(if text.len()==1usize && text.as_slice()[0]<32u8 {""} else {text.as_slice()});
+        let key=KeyEvent{keycode:code,keysym:sym,mods:flags,text:bytes,repeat:state==2u32};
+        conn.batch.emit(if state!=0u32 {PlatformEvent.KeyDown(key)} else {PlatformEvent.KeyUp(key)});
+    });
+}
+fn kbd_mods(p:*mut Connection,_proxy:usize,_serial:u32,dep:u32,lat:u32,lck:u32,group:u32) can(Ffi) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        var held=0u32;
+        let _=conn.keyboard.with_mut::[()](0usize,|inout kb| {
+            let _=kb.state.update_mask(dep,lat,lck,0u32,0u32,group);
+            if let Some(m)=CStr.checked("Control\0") { if kb.state.mod_name_is_active(m) {held=held | 1u32;} }
+            if let Some(m)=CStr.checked("Mod1\0") { if kb.state.mod_name_is_active(m) {held=held | 2u32;} }
+            if let Some(m)=CStr.checked("Shift\0") { if kb.state.mod_name_is_active(m) {held=held | 4u32;} }
+            if let Some(m)=CStr.checked("Mod4\0") { if kb.state.mod_name_is_active(m) {held=held | 8u32;} }
+        });
+        if held!=conn.kbd_mods {conn.due=0u64;}
+        conn.kbd_mods=held;
+    });
+}
+fn kbd_repeat(p:*mut Connection,_proxy:usize,rate:i32,delay:i32) {
+    with_ptr::[Connection,()](p,|inout c| {
+        c.period=if rate>0i32 {1000000000u64/min(200u64,rate as u64)} else {0u64};
+        c.delay=max(0i32,delay) as u64*1000000u64;
+        c.due=0u64;
+    });
+}
+
+fn global_added(p:*mut Connection,reg:usize,id:u32,name:*u8,v:u32) can(Ffi,Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        if conn.disconnected || v==0u32 {return;}
+        trust(RawPtr) {
+            if cstr_eq(name,"wl_compositor") && conn.compositor==0usize {
+                conn.required[0]=id;
+                conn.compositor=bind(reg,id,name,if v<4u32 {v} else {4u32},core(c_literal("wl_compositor_interface")));
+            } else if cstr_eq(name,"wl_shm") && conn.shm==0usize {
+                conn.required[1]=id;
+                conn.shm=bind(reg,id,name,1u32,core(c_literal("wl_shm_interface")));
+            } else if cstr_eq(name,"zwlr_layer_shell_v1") && conn.shell==0usize {
+                conn.required[2]=id;
+                conn.shell=bind(reg,id,name,if v<4u32 {v} else {4u32},zwlr_layer_shell_v1_interface() as usize);
+            } else if cstr_eq(name,"vicinae_hotkey_manager_v1") {
+                conn.hotkeys=bind(reg,id,name,1u32,vicinae_hotkey_manager_v1_interface() as usize);
+            } else if cstr_eq(name,"wp_fractional_scale_manager_v1") {
+                conn.fractions=bind(reg,id,name,1u32,wp_fractional_scale_manager_v1_interface() as usize);
+            } else if cstr_eq(name,"wp_viewporter") && conn.viewporter==0usize {
+                conn.required[3]=id;
+                conn.viewporter=bind(reg,id,name,1u32,wp_viewporter_interface() as usize);
+            } else if cstr_eq(name,"wp_cursor_shape_manager_v1") && !conn.cursor.bound() {
+                let manager=bind(reg,id,name,1u32,wp_cursor_shape_manager_v1_interface() as usize);
+                conn.cursor.bind(id,manager,conn.pointer);
+            } else if cstr_eq(name,"zwp_primary_selection_device_manager_v1") && conn.clipboard.primary==0usize {
+                conn.clipboard.primary=bind(reg,id,name,1u32,zwp_primary_selection_device_manager_v1_interface() as usize);
+                conn.clipboard.connect(conn.seat);
+            } else if cstr_eq(name,"wl_data_device_manager") && conn.clipboard.manager==0usize {
+                conn.clipboard.manager=bind(reg,id,name,min(v,3u32),core(c_literal("wl_data_device_manager_interface")));
+                conn.clipboard.global_id=id;
+                conn.clipboard.connect(conn.seat);
+            } else if cstr_eq(name,"wl_seat") && conn.seat==0usize {
+                let sv=min(v,8u32);
+                let seat=bind(reg,id,name,sv,core(c_literal("wl_seat_interface")));
+                if seat!=0usize {
+                    conn.seat=seat;
+                    conn.seat_id=id;
+                    if wl_proxy_add_listener(seat,raw_ptr(conn.seat_events) as usize,raw_mut(inout conn) as usize)!=0i32 {
+                        conn.drop_seat();
+                    } else {conn.clipboard.connect(seat);}
+                }
+            } else if cstr_eq(name,"wl_output") && v>=4u32 {
+                for i in 0usize..MAX_OUTPUTS {
+                    if conn.outputs[i].proxy!=0usize {continue;}
+                    let output=bind(reg,id,name,4u32,core(c_literal("wl_output_interface")));
+                    if output==0usize {return;}
+                    conn.outputs[i]=Output{proxy:output,global_id:id,..default};
+                    if wl_proxy_add_listener(output,raw_ptr(conn.output_events) as usize,raw_mut(inout conn.outputs[i]) as usize)!=0i32 {
+                        destroy(output,0u32);
+                        conn.outputs[i]=Output{..default};
+                    }
+                    return;
+                }
+            }
+        }
+    });
+}
+fn global_removed(p:*mut Connection,reg:usize,id:u32) can(RawPtr, Ffi,Alloc) {
+    with_ptr::[Connection,()](p,|inout conn| {
+        conn.cursor.removed(id);
+        if conn.clipboard.global_id==id && id!=0u32 {conn.clipboard.disconnect();return;}
+        if conn.seat_id==id && id!=0u32 {conn.drop_seat();return;}
+        for bound in conn.required {
+            if bound==id && id!=0u32 {conn.disconnected=true;return;}
+        }
+        for i in 0usize..MAX_OUTPUTS {
+            let output=conn.outputs[i].proxy;
+            if output==0usize || conn.outputs[i].global_id!=id {continue;}
+            destroy(output,0u32);
+            conn.outputs[i]=Output{..default};
+            return;
+        }
+    });
+}
+
+impl Connection {
+    fn roundtrip(inout self)->bool can(RawPtr, Ffi,Block) {
+        if !self.disconnected && wl_display_roundtrip(self.display)<0i32 {self.disconnected=true;}
+        return !self.disconnected;
+    }
+    fn flush(inout self)->bool can(Ffi,RawPtr) {
+        if self.disconnected || self.display==0usize {return false;}
+        loop {
+            if wl_display_flush(self.display)>=0i32 {self.blocked=false;return true;}
+            let code=errno_value();
+            if code==EINTR {continue;}
+            if code==EAGAIN {self.blocked=true;return true;}
+            self.disconnected=true;
+            return false;
+        }
+    }
+    pub fn start(inout self)->bool can(Ffi,Block,RawPtr) {
+        self.registry_events=[global_added as usize,global_removed as usize];
+        self.output_events=[geometry as usize,mode as usize,done as usize,scale as usize,output_name as usize,description as usize];
+        self.seat_events=[seat_capabilities as usize,seat_name as usize];
+        self.pointer_events=[ptr_enter as usize,ptr_leave as usize,ptr_motion as usize,ptr_button as usize,
+            ptr_axis as usize,ptr_frame as usize,ptr_axis_source as usize,ptr_axis_stop as usize,
+            ptr_axis_discrete as usize,ptr_axis_value120 as usize,ptr_axis_rel_dir as usize];
+        self.keyboard_events=[kbd_keymap as usize,kbd_enter as usize,kbd_leave as usize,kbd_key as usize,
+            kbd_mods as usize,kbd_repeat as usize];
+        self.display=wl_display_connect(0usize);
+        if self.display==0usize {return false;}
+        self.registry=create(self.display,1u32,core(c_literal("wl_registry_interface")),1u32,[obj(0usize)]);
+        if self.registry==0usize || wl_proxy_add_listener(self.registry,raw_ptr(self.registry_events) as usize,raw_mut(inout self) as usize)!=0i32 {return false;}
+        // Bind globals, then receive the output names generated by those binds.
+        if !self.roundtrip() || self.shell==0usize || self.hotkeys==0usize || self.fractions==0usize ||
+            self.compositor==0usize || self.shm==0usize || self.viewporter==0usize {return false;}
+        self.hotkey=create(self.hotkeys,1u32,vicinae_hotkey_v1_interface() as usize,1u32,
+            [obj(0usize),uint(32u32),uint(8u32),obj(0usize),str_arg(c_literal("org.derp.Agent")),str_arg(c_literal("DerpAgent"))]);
+        return self.hotkey!=0usize && wl_proxy_add_listener(self.hotkey,raw_ptr(self.hotkey_events) as usize,raw_mut(inout self) as usize)==0i32 && self.roundtrip();
+    }
+    pub fn stop(inout self) can(RawPtr,Alloc,Ffi) {
+        self.hide();
+        for i in 0usize..MAX_OUTPUTS {destroy(self.outputs[i].proxy,0u32);}
+        destroy(self.hotkey,0u32);destroy(self.hotkeys,0u32);destroy(self.fractions,0u32);
+        destroy(self.viewporter,0u32);
+        if self.shell!=0usize {
+            if wl_proxy_get_version(self.shell)>=3u32 {destroy(self.shell,1u32);}
+            else {wl_proxy_destroy(self.shell);}
+        }
+        self.drop_seat();
+        self.clipboard.disconnect();
+        let cursor=replace(inout self.cursor,LayerCursor.new());
+        (move cursor).dispose();
+        for proxy in [self.shm,self.compositor,self.registry] {if proxy!=0usize {wl_proxy_destroy(proxy);}}
+        if self.display!=0usize {let _=wl_display_flush(self.display);wl_display_disconnect(self.display);}
+    }
+    fn output(self,name:Slice[u8])->usize {
+        if name.len()==0usize {return 0usize;}
+        for i in 0usize..MAX_OUTPUTS {
+            let o=self.outputs[i];
+            if o.proxy!=0usize && slice_eq(o.name[..o.len],name) {return o.proxy;}
+        }
+        return 0usize;
+    }
+
+    // Let clicks and keystrokes reach the previous window throughout the exit.
+    pub fn dismiss(inout self)->bool can(RawPtr,Ffi) {
+        self.due=0u64;
+        let compositor=self.compositor;
+        return self.windows.with_mut::[bool](0usize,|inout win| {
+            return win.dismiss(compositor);
+        }) ?? false;
+    }
+    pub fn resume(inout self)->bool can(RawPtr,Ffi) {
+        return self.windows.with_mut::[bool](0usize,|inout win| {
+            return win.set_keyboard(LayerKeyboard.Exclusive);
+        }) ?? false;
+    }
+    pub fn hide(inout self) can(RawPtr,Alloc,Ffi) {
+        self.surface=0usize;
+        self.ptr_surface=0usize;
+        self.kbd_surface=0usize;self.due=0u64;
+        self.wheel=WheelFrame.empty();
+        destroy(replace(inout self.fraction,0usize),0u32);
+        if let Some(window)=self.windows.pop() {(move window).dispose();}
+        let _=self.flush();
+    }
+    pub fn open(inout self,monitor:Slice[u8],w:i32,h:i32)->bool can(RawPtr,Alloc,Ffi,Block) {
+        let surface=create(self.compositor,0u32,core(c_literal("wl_surface_interface")),wl_proxy_get_version(self.compositor),[obj(0usize)]);
+        if surface==0usize {return false;}
+        self.surface=surface;
+        self.fraction=create(self.fractions,1u32,wp_fractional_scale_v1_interface() as usize,1u32,[obj(0usize),obj(surface)]);
+        if self.fraction==0usize || wl_proxy_add_listener(self.fraction,raw_ptr(self.scale_events) as usize,raw_mut(inout self) as usize)!=0i32 {return false;}
+        let name=CStr.checked("derp-agent\0") ?? return false;
+        let style=LayerStyle{level:3u32,anchor:1u32,keyboard:LayerKeyboard.Exclusive,..default};
+        let window=LayerSurface.adopt(surface,self.compositor,self.shm,self.viewporter,self.shell,self.output(monitor),name,style,geometry_for(w,h)) ?? return false;
+        if let Err(_)=self.windows.push_or_dispose(move window) {return false;}
+        return self.roundtrip();
+    }
+    // The transparent margin and feedback bubble should never grab clicks.
+    pub fn input_height(self,h:i32) can(Ffi,RawPtr) {
+        let region=create(self.compositor,1u32,core(c_literal("wl_region_interface")),1u32,[obj(0usize)]);
+        if region==0usize {return;}
+        send(region,1u32,[int_arg(0i32),int_arg(0i32),int_arg(620i32),int_arg(h)]);
+        send(self.surface,5u32,[obj(region)]);
+        destroy(region,0u32);
+    }
+    pub fn sync(inout self)->bool can(Ffi,Block,RawPtr) {return self.roundtrip();}
+    pub fn draw(inout self,pixels:Slice[u32],pw:i32,ph:i32,w:i32,h:i32,top:i32)->bool can(Alloc,Ffi,Block) {
+        var g=geometry_for(w,h);g.top=top;
+        let scale=self.scale;
+        return self.windows.with_mut::[bool](0usize,|inout win| {
+            return win.render(g,pw,ph,scale,|dst,damage| {
+                for i in 0usize..pixels.len() {dst[i]=pixels[i];}
+                return (Some(Region.new(true)),false);
+            });
+        }) ?? false;
+    }
+    pub fn poll(inout self,ms:i32,activity_fd:i32)->bool can(RawPtr,Ffi,Alloc,Block) {
+        let d=self.display;
+        if wl_display_dispatch_pending(d)<0i32 {return false;}
+        let event=self.windows.with_mut::[LayerEvent](0usize,|inout w| {return w.advance();}) ?? LayerEvent.Idle;
+        if event==LayerEvent.Closed {self.hide();}
+        if !self.flush() {return false;}
+        if self.toggle || self.batch.events.len()!=0usize || wl_display_prepare_read(d)!=0i32 {return true;}
+        let (rd,wr)=self.clipboard.fds();
+        var fds=[PollFd{fd:wl_display_get_fd(d),events:if self.blocked {POLLIN|POLLOUT} else {POLLIN},revents:0i16},
+            PollFd{fd:rd,events:POLLIN,revents:0i16},PollFd{fd:wr,events:POLLOUT,revents:0i16},
+            PollFd{fd:activity_fd,events:POLLIN,revents:0i16}];
+        var wait=if rd>=0i32 || wr>=0i32 {16i32} else {ms};
+        if self.due!=0u64 {
+            let when=now_ns();
+            let remaining=if self.due>when {((self.due-when+999999u64)/1000000u64) as i32} else {0i32};
+            if wait<0i32 || remaining<wait {wait=remaining;}
+        }
+        let _=poll_fds((inout fds).as_mut_slice(),wait);
+        if fds[0].revents!=0i16 {
+            if wl_display_read_events(d)<0i32 || wl_display_dispatch_pending(d)<0i32 {return false;}
+        } else {wl_display_cancel_read(d);}
+        if self.due!=0u64 && self.due<=now_ns() {
+            self.due=now_ns()+self.period;
+            let code=self.repeat_code;
+            kbd_key(raw_mut(inout self),0usize,0u32,0u32,code,2u32);
+        }
+        return !self.disconnected;
+    }
+}

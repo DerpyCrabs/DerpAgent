@@ -1,0 +1,98 @@
+// Lucide geometry adapted from the shell (LICENSE-Lucide). Round strokes in a 24-unit view box.
+import rune.{Frame,UiStyle,UiError};
+import image.{ImageView};
+pub enum Glyph { AppWindow, ArrowUp, Check, ChevronDown, ClipboardPaste, Close, Copy, File, Folder, History, Layers, Mic, Pencil, Plus, Scan, Search, Stop, Undo2, FilePlus, Text }
+@extern("C") fn sqrtf(n:f32)->f32;
+
+fn stroke(x:f32,y:f32,line:Slice[f32])->f32 {
+    var d=100.0f32;
+    var i=2usize;
+    while i<line.len() {
+        let a=x-line[i-2usize];let b=y-line[i-1usize];
+        let u=line[i]-line[i-2usize];let v=line[i+1usize]-line[i-1usize];
+        let t=max(0.0f32,min(1.0f32,(a*u+b*v)/(u*u+v*v)));
+        let dx=a-t*u;let dy=b-t*v;
+        d=min(d,dx*dx+dy*dy);
+        i+=2usize;
+    }
+    return d;
+}
+fn circle(x:f32,y:f32,r:f32)->f32 can(Ffi) {
+    let v=sqrtf(x*x+y*y)-r;
+    return v*v;
+}
+fn distance(g:Glyph,x:f32,y:f32)->f32 can(Ffi) {
+    return match g {
+        Glyph.AppWindow=>min(min(min(stroke(x,y,[3.0f32,8.0f32,21.0f32,8.0f32]),
+            stroke(x,y,[2.0f32,6.0f32,4.0f32,4.0f32,20.0f32,4.0f32,22.0f32,6.0f32,22.0f32,18.0f32,20.0f32,20.0f32,4.0f32,20.0f32,2.0f32,18.0f32,2.0f32,6.0f32])),
+            stroke(x,y,[14.0f32,4.0f32,14.0f32,8.0f32])),
+            stroke(x,y,[18.0f32,4.0f32,18.0f32,8.0f32])),
+        Glyph.ArrowUp=>min(stroke(x,y,[5.0f32,12.0f32,12.0f32,5.0f32,19.0f32,12.0f32]),
+            stroke(x,y,[12.0f32,5.0f32,12.0f32,19.0f32])),
+        Glyph.Check=>stroke(x,y,[4.0f32,12.0f32,9.0f32,17.0f32,20.0f32,6.0f32]),
+        Glyph.ChevronDown=>stroke(x,y,[6.0f32,9.0f32,12.0f32,15.0f32,18.0f32,9.0f32]),
+        Glyph.ClipboardPaste=>min(min(min(min(stroke(x,y,[8.0f32,4.0f32,6.0f32,4.0f32,4.0f32,6.0f32,4.0f32,20.0f32,6.0f32,22.0f32,18.0f32,22.0f32,20.0f32,20.0f32]),
+            stroke(x,y,[16.0f32,4.0f32,18.0f32,4.0f32,20.0f32,6.0f32,20.0f32,8.0f32])),
+            stroke(x,y,[8.0f32,2.0f32,16.0f32,2.0f32,16.0f32,6.0f32,8.0f32,6.0f32,8.0f32,2.0f32])),
+            stroke(x,y,[12.0f32,14.0f32,20.0f32,14.0f32])),
+            stroke(x,y,[17.0f32,11.0f32,20.0f32,14.0f32,17.0f32,17.0f32])),
+        Glyph.Close=>min(stroke(x,y,[6.0f32,6.0f32,18.0f32,18.0f32]),
+            stroke(x,y,[6.0f32,18.0f32,18.0f32,6.0f32])),
+        Glyph.Copy=>min(stroke(x,y,[4.0f32,16.0f32,2.0f32,14.0f32,2.0f32,4.0f32,4.0f32,2.0f32,14.0f32,2.0f32,16.0f32,4.0f32]),
+            stroke(x,y,[8.0f32,10.0f32,10.0f32,8.0f32,20.0f32,8.0f32,22.0f32,10.0f32,22.0f32,20.0f32,20.0f32,22.0f32,10.0f32,22.0f32,8.0f32,20.0f32,8.0f32,10.0f32])),
+        Glyph.File=>min(stroke(x,y,[6.0f32,22.0f32,4.0f32,20.0f32,4.0f32,4.0f32,6.0f32,2.0f32,14.0f32,2.0f32,20.0f32,8.0f32,20.0f32,20.0f32,18.0f32,22.0f32,6.0f32,22.0f32]),
+            stroke(x,y,[14.0f32,2.0f32,14.0f32,8.0f32,20.0f32,8.0f32])),
+        Glyph.Folder=>stroke(x,y,[20.0f32,20.0f32,21.4f32,19.4f32,22.0f32,18.0f32,22.0f32,8.0f32,21.4f32,6.6f32,20.0f32,6.0f32,12.0f32,6.0f32,9.0f32,3.0f32,4.0f32,3.0f32,2.6f32,3.6f32,2.0f32,5.0f32,2.0f32,18.0f32,2.6f32,19.4f32,4.0f32,20.0f32,20.0f32,20.0f32]),
+        Glyph.History=>min(min(stroke(x,y,[3.0f32,3.0f32,3.0f32,8.0f32,8.0f32,8.0f32]),
+            stroke(x,y,[12.0f32,7.0f32,12.0f32,12.0f32,16.0f32,14.0f32])),
+            stroke(x,y,[3.0f32,12.0f32,3.7f32,15.4f32,5.6f32,18.4f32,8.6f32,20.3f32,12.0f32,21.0f32,15.4f32,20.3f32,18.4f32,18.4f32,20.3f32,15.4f32,21.0f32,12.0f32,20.3f32,8.6f32,18.4f32,5.6f32,15.4f32,3.7f32,12.0f32,3.0f32,8.6f32,3.7f32,5.6f32,5.6f32,3.0f32,8.0f32])),
+        Glyph.Layers=>min(min(stroke(x,y,[2.0f32,7.0f32,12.0f32,2.0f32,22.0f32,7.0f32,12.0f32,12.0f32,2.0f32,7.0f32]),
+            stroke(x,y,[2.0f32,12.0f32,12.0f32,17.0f32,22.0f32,12.0f32])),
+            stroke(x,y,[2.0f32,17.0f32,12.0f32,22.0f32,22.0f32,17.0f32])),
+        Glyph.Mic=>min(min(stroke(x,y,[12.0f32,19.0f32,12.0f32,22.0f32]),
+            stroke(x,y,[5.0f32,10.0f32,5.0f32,12.0f32,5.5f32,14.7f32,7.0f32,17.0f32,9.3f32,18.5f32,12.0f32,19.0f32,14.7f32,18.5f32,17.0f32,17.0f32,18.5f32,14.7f32,19.0f32,12.0f32,19.0f32,10.0f32])),
+            stroke(x,y,[9.0f32,5.0f32,9.9f32,2.9f32,12.0f32,2.0f32,14.1f32,2.9f32,15.0f32,5.0f32,15.0f32,12.0f32,14.1f32,14.1f32,12.0f32,15.0f32,9.9f32,14.1f32,9.0f32,12.0f32,9.0f32,5.0f32])),
+        Glyph.Pencil=>min(stroke(x,y,[2.0f32,22.0f32,4.0f32,16.0f32,17.0f32,3.0f32,20.0f32,2.0f32,22.0f32,4.0f32,21.0f32,7.0f32,8.0f32,20.0f32,2.0f32,22.0f32]),
+            stroke(x,y,[15.0f32,5.0f32,19.0f32,9.0f32])),
+        Glyph.Plus=>min(stroke(x,y,[5.0f32,12.0f32,19.0f32,12.0f32]),
+            stroke(x,y,[12.0f32,5.0f32,12.0f32,19.0f32])),
+        Glyph.Scan=>min(min(min(stroke(x,y,[3.0f32,7.0f32,3.0f32,5.0f32,5.0f32,3.0f32,7.0f32,3.0f32]),
+            stroke(x,y,[17.0f32,3.0f32,19.0f32,3.0f32,21.0f32,5.0f32,21.0f32,7.0f32])),
+            stroke(x,y,[21.0f32,17.0f32,21.0f32,19.0f32,19.0f32,21.0f32,17.0f32,21.0f32])),
+            stroke(x,y,[7.0f32,21.0f32,5.0f32,21.0f32,3.0f32,19.0f32,3.0f32,17.0f32])),
+        Glyph.Search=>min(stroke(x,y,[16.66f32,16.66f32,21.0f32,21.0f32]),
+            circle(x-11.0f32,y-11.0f32,8.0f32)),
+        Glyph.Stop=>min(stroke(x,y,[9.0f32,9.0f32,15.0f32,9.0f32,15.0f32,15.0f32,9.0f32,15.0f32,9.0f32,9.0f32]),
+            circle(x-12.0f32,y-12.0f32,10.0f32)),
+        Glyph.Undo2=>min(stroke(x,y,[9.0f32,14.0f32,4.0f32,9.0f32,9.0f32,4.0f32]),
+            stroke(x,y,[4.0f32,9.0f32,14.5f32,9.0f32,17.25f32,9.7f32,19.3f32,11.8f32,20.0f32,14.5f32,19.3f32,17.25f32,17.25f32,19.3f32,14.5f32,20.0f32,11.0f32,20.0f32])),
+        Glyph.FilePlus=>min(min(min(stroke(x,y,[6.0f32,22.0f32,4.0f32,20.0f32,4.0f32,4.0f32,6.0f32,2.0f32,14.0f32,2.0f32,20.0f32,8.0f32,20.0f32,20.0f32,18.0f32,22.0f32,6.0f32,22.0f32]),
+            stroke(x,y,[14.0f32,2.0f32,14.0f32,8.0f32,20.0f32,8.0f32])),
+            stroke(x,y,[9.0f32,15.0f32,15.0f32,15.0f32])),
+            stroke(x,y,[12.0f32,12.0f32,12.0f32,18.0f32])),
+        Glyph.Text=>min(min(min(min(stroke(x,y,[6.0f32,22.0f32,4.0f32,20.0f32,4.0f32,4.0f32,6.0f32,2.0f32,14.0f32,2.0f32,20.0f32,8.0f32,20.0f32,20.0f32,18.0f32,22.0f32,6.0f32,22.0f32]),
+            stroke(x,y,[14.0f32,2.0f32,14.0f32,8.0f32,20.0f32,8.0f32])),
+            stroke(x,y,[8.0f32,9.0f32,10.0f32,9.0f32])),
+            stroke(x,y,[8.0f32,13.0f32,16.0f32,13.0f32])),
+            stroke(x,y,[8.0f32,17.0f32,16.0f32,17.0f32])),
+    };
+}
+pub fn icon(f:Frame,scale:f32,g:Glyph,color:u32)->Result[(),UiError] can(Alloc,Ffi) {
+    let size=match g {Glyph.ChevronDown=>13.0f32,Glyph.Close=>14.0f32,Glyph.ArrowUp=>18.0f32,_=>16.0f32};
+    let side=min(96usize,max(1usize,(size*scale+0.5f32) as usize));
+    let ratio=side as f32/24.0f32;
+    var pixels=[0u8;36864];
+    for y in 0usize..side {
+        for x in 0usize..side {
+            let d=distance(g,(x as f32+0.5f32)/ratio,(y as f32+0.5f32)/ratio);
+            let coverage=min(1.0f32,max(0.0f32,0.5f32+(1.0f32-sqrtf(d))*ratio));
+            let i=(y*side+x)*4usize;
+            pixels[i]=(color>>24u32) as u8;
+            pixels[i+1usize]=((color>>16u32)&255u32) as u8;
+            pixels[i+2usize]=((color>>8u32)&255u32) as u8;
+            pixels[i+3usize]=(coverage*(color&255u32) as f32) as u8;
+        }
+    }
+    return f.image(ImageView{width:side as u32,height:side as u32,stride:side*4usize,pixels:pixels[..side*side*4usize]},
+        UiStyle{width:size,height:size,..default});
+}
